@@ -34,7 +34,11 @@ data class SavedPokemon(
     val fastMoveId: String? = null,
     val chargedMove1Id: String? = null,
     val chargedMove2Id: String? = null,
-    val savedAtMs: Long = 0L
+    val savedAtMs: Long = 0L,
+    val maxForm: MaxForm = MaxForm.NONE,
+    val gMaxType: String? = null,
+    val hasGuard: Boolean = false,
+    val hasSpirit: Boolean = false
 ) {
     fun ivPercent(): Int = ((ivAtk + ivDef + ivSta) * 100.0 / 45.0).roundToInt()
 }

@@ -13,8 +13,12 @@ android {
         applicationId = "com.pogooverlay.app"
         minSdk = 29
         targetSdk = 35
-        versionCode = 4
-        versionName = "0.3.0"
+        val testVersionCodeOverride = providers.gradleProperty("testVersionCodeOverride")
+            .orNull?.toIntOrNull()
+        val testVersionNameOverride = providers.gradleProperty("testVersionNameOverride")
+            .orNull?.takeIf { it.isNotBlank() }
+        versionCode = testVersionCodeOverride ?: 5
+        versionName = testVersionNameOverride ?: "0.4.0"
     }
 
     buildTypes {
@@ -38,6 +42,7 @@ android {
 
     buildFeatures {
         compose = true
+        buildConfig = true
     }
 }
 

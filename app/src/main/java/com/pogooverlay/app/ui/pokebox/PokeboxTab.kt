@@ -68,6 +68,11 @@ import com.pogooverlay.app.core.data.PokemonSpecies
 import com.pogooverlay.app.core.data.PokemonType
 import com.pogooverlay.app.core.pokebox.MoveData
 import com.pogooverlay.app.core.pokebox.PokebattlerClient
+import com.pogooverlay.app.core.pokebox.BattleSettings
+import com.pogooverlay.app.core.pokebox.MaxForm
+import com.pogooverlay.app.core.pokebox.crowned
+import com.pogooverlay.app.core.pokebox.crownedMaxAttackName
+import com.pogooverlay.app.core.data.RaidBossEntry
 import com.pogooverlay.app.core.pokebox.PokebattlerTopCounter
 import com.pogooverlay.app.core.pokebox.PokemonMathEngine
 import com.pogooverlay.app.core.pokebox.RaidBattleSimulator
@@ -230,10 +235,16 @@ fun PokeboxTabContent(
                                     fontSize = 11.sp,
                                 )
                                 val fastName = item.fastMoveId?.let { movesById[it]?.displayName }
-                                val chargedName = item.chargedMove1Id?.let { movesById[it]?.displayName }
-                                if (fastName != null || chargedName != null) {
+                                val charged1Name = item.chargedMove1Id?.let { movesById[it]?.displayName }
+                                val charged2Name = item.chargedMove2Id?.let { movesById[it]?.displayName }
+                                val chargedSummary = listOfNotNull(charged1Name, charged2Name)
+                                    .distinct()
+                                    .joinToString(" / ")
+                                val moveLine = listOfNotNull(fastName, chargedSummary.takeIf { it.isNotEmpty() })
+                                    .joinToString(" · ")
+                                if (moveLine.isNotEmpty()) {
                                     Text(
-                                        text = listOfNotNull(fastName, chargedName).joinToString(" + "),
+                                        text = moveLine,
                                         color = PokedexInk.copy(alpha = 0.78f),
                                         fontSize = 11.sp,
                                         maxLines = 1,
@@ -409,6 +420,59 @@ private fun PokemonDetailDialog(
                     }
                 }
 
+                // Saved Moves & Max Eligibility
+                val fastDisplay = pokemon.fastMoveId?.let { movesById[it]?.displayName ?: it } ?: "Not set"
+                val charged1Display = pokemon.chargedMove1Id?.let { movesById[it]?.displayName ?: it } ?: "Not set"
+                val charged2Display = pokemon.chargedMove2Id?.let { movesById[it]?.displayName ?: it }
+                val showMaxInfo = !pokemon.isShadow && (
+                    species.crowned() || pokemon.maxForm != MaxForm.NONE || pokemon.hasGuard || pokemon.hasSpirit
+                )
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = PokedexSubtle,
+                    border = BorderStroke(1.dp, PokedexBorder),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Text(
+                            text = if (showMaxInfo) "Saved Moves & Max Eligibility" else "Saved Moves",
+                            color = PokedexInk,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
+                        DetailRow("Fast Move", fastDisplay)
+                        DetailRow("Charged 1", charged1Display)
+                        if (charged2Display != null) {
+                            DetailRow("Charged 2", charged2Display)
+                        }
+                        if (showMaxInfo) {
+                            HorizontalDivider(
+                                color = PokedexBorder,
+                                modifier = Modifier.padding(vertical = 4.dp),
+                            )
+                            val maxLabel = if (species.crowned()) "Crowned (Max-eligible)" else pokemon.maxForm.label
+                            DetailRow("Max Form", maxLabel)
+                            if (species.crowned()) {
+                                val sigName = species.crownedMaxAttackName() ?: "Signature"
+                                DetailRow("Max Attack", "$sigName (Steel)")
+                            } else if (pokemon.maxForm == MaxForm.GIGANTAMAX) {
+                                val gType = pokemon.gMaxType?.let { PokemonType.fromApiKey(it)?.displayName ?: it } ?: "Not set"
+                                DetailRow("G-Max Type", gType)
+                            }
+                            val supportMoves = listOfNotNull(
+                                if (pokemon.hasGuard) "Guard" else null,
+                                if (pokemon.hasSpirit) "Spirit" else null,
+                            ).joinToString(" · ")
+                            if (supportMoves.isNotEmpty()) {
+                                DetailRow("Support Moves", supportMoves)
+                            }
+                        }
+                    }
+                }
+
                 // Moveset Grade
                 moveEval?.let { eval ->
                     Surface(
@@ -533,6 +597,11 @@ private fun AddEditPokemonDialog(
     var isLucky by remember { mutableStateOf(initial?.isLucky ?: false) }
     var fastMoveId by remember { mutableStateOf(initial?.fastMoveId) }
     var chargedMove1Id by remember { mutableStateOf(initial?.chargedMove1Id) }
+    var chargedMove2Id by remember { mutableStateOf(initial?.chargedMove2Id) }
+    var maxForm by remember { mutableStateOf(initial?.maxForm ?: MaxForm.NONE) }
+    var gMax by remember { mutableStateOf(initial?.gMaxType?.let { PokemonType.fromApiKey(it) }) }
+    var guard by remember { mutableStateOf(initial?.hasGuard == true) }
+    var spirit by remember { mutableStateOf(initial?.hasSpirit == true) }
 
     val searchResults = remember(speciesQuery, matcher) {
         if (speciesQuery.isBlank() || selectedSpecies?.speciesName == speciesQuery) emptyList()
@@ -609,8 +678,13 @@ private fun AddEditPokemonDialog(
                                     .clickable {
                                         selectedSpecies = sp
                                         speciesQuery = sp.speciesName
-                                        fastMoveId = sp.quickMoves.firstOrNull()
-                                        chargedMove1Id = sp.cinematicMoves.firstOrNull()
+                                        fastMoveId = null
+                                        chargedMove1Id = null
+                                        chargedMove2Id = null
+                                        maxForm = MaxForm.NONE
+                                        gMax = null
+                                        guard = false
+                                        spirit = false
                                     },
                             ) {
                                 Row(
@@ -694,8 +768,28 @@ private fun AddEditPokemonDialog(
                             selectedMoveId = chargedMove1Id,
                             moveIds = sp.cinematicMoves,
                             movesById = movesById,
-                            onSelect = { chargedMove1Id = it },
+                            onSelect = { chargedMove1Id = it; if (it == chargedMove2Id) chargedMove2Id = null },
                         )
+                        if (chargedMove1Id != null || chargedMove2Id != null) MoveSelectorDropdown(
+                            label = "Second Charged Move", selectedMoveId = chargedMove2Id,
+                            moveIds = sp.cinematicMoves.filterNot { it == chargedMove1Id },
+                            movesById = movesById, onSelect = { chargedMove2Id = it }
+                        )
+                    }
+                    if (!isShadow && "mega" !in sp.tags && "primal" !in sp.tags) {
+                        if (sp.crowned()) Text("Crowned • eligible without Dynamax", fontSize = 12.sp)
+                        else Choice("Max eligibility", maxForm, MaxForm.entries, { it.label }) { maxForm = it }
+                        if (maxForm == MaxForm.GIGANTAMAX && !sp.crowned()) {
+                            Choice<PokemonType?>("G-Max move", gMax, listOf(null) + PokemonType.entries,
+                                { it?.displayName ?: "Check in GO" }) { gMax = it }
+                        }
+                        if (maxForm != MaxForm.NONE || sp.crowned()) {
+                            Text("Unlocked support moves", fontSize = 12.sp)
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                FilterChip(guard, { guard = !guard }, label = { Text("Guard") })
+                                FilterChip(spirit, { spirit = !spirit }, label = { Text("Spirit") })
+                            }
+                        }
                     }
                 }
 
@@ -721,6 +815,12 @@ private fun AddEditPokemonDialog(
                                 isMegaCapable = sp.tags.contains("mega"),
                                 fastMoveId = fastMoveId,
                                 chargedMove1Id = chargedMove1Id,
+                                chargedMove2Id = chargedMove2Id,
+                                nickname = initial?.nickname,
+                                maxForm = if (isShadow || sp.crowned()) MaxForm.NONE else maxForm,
+                                gMaxType = gMax?.apiKey.takeIf { !isShadow && maxForm == MaxForm.GIGANTAMAX },
+                                hasGuard = guard && !isShadow && (sp.crowned() || maxForm != MaxForm.NONE),
+                                hasSpirit = spirit && !isShadow && (sp.crowned() || maxForm != MaxForm.NONE),
                                 savedAtMs = System.currentTimeMillis(),
                             )
                         )
@@ -743,34 +843,18 @@ fun BossBestTeamCard(
     savedPokemon: List<SavedPokemon>,
     speciesById: Map<String, PokemonSpecies>,
     movesById: Map<String, MoveData>,
-    initialTier: Int = 5,
+    initial: BattleSettings = BattleSettings(),
+    raid: RaidBossEntry? = null,
 ) {
-    var selectedTier by remember(bossSpecies.speciesId) { mutableIntStateOf(initialTier) }
-    var weatherBoost by remember { mutableStateOf(false) }
+    var settings by remember(bossSpecies.speciesId, initial, raid) { mutableStateOf(initial) }
+    val selectedTier = settings.tier
     var pokebattlerCounters by remember(bossSpecies.speciesId, selectedTier) {
         mutableStateOf<List<PokebattlerTopCounter>?>(null)
     }
-    var loadingPb by remember { mutableStateOf(false) }
-    var pbError by remember { mutableStateOf<String?>(null) }
+    var loadingPb by remember(bossSpecies.speciesId, selectedTier) { mutableStateOf(false) }
+    var pbError by remember(bossSpecies.speciesId, selectedTier) { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
     val client = remember { PokebattlerClient() }
-
-    val verdict = remember(bossSpecies, savedPokemon, speciesById, movesById, selectedTier, weatherBoost) {
-        val weatherTypes = if (weatherBoost) {
-            RaidBattleSimulator.simulatePersonalTeam(savedPokemon, speciesById, movesById, bossSpecies, selectedTier)
-                .team.firstOrNull()?.chargedMove?.type?.let { PokemonType.fromApiKey(it) }
-                ?.let { setOf(it) } ?: emptySet()
-        } else emptySet()
-
-        RaidBattleSimulator.simulatePersonalTeam(
-            savedBox = savedPokemon,
-            speciesById = speciesById,
-            movesById = movesById,
-            bossSpecies = bossSpecies,
-            raidTier = selectedTier,
-            weatherBoostTypes = weatherTypes,
-        )
-    }
 
     Surface(
         shape = RoundedCornerShape(16.dp),
@@ -782,13 +866,20 @@ fun BossBestTeamCard(
             modifier = Modifier.padding(12.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
+            BattleControls(settings, { settings = it }, bossSpecies, savedPokemon, speciesById, movesById, raid)
+            if (!settings.standard) return@Column
+            val verdict = remember(bossSpecies, savedPokemon, speciesById, movesById, settings) {
+                RaidBattleSimulator.simulatePersonalTeam(savedPokemon, speciesById, movesById, bossSpecies,
+                    selectedTier, settings.weather.boosted)
+            }
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
                 Text(
-                    text = "My Best Team & Winnability",
+                    text = "Raid estimate",
+                    modifier = Modifier.weight(1f),
                     color = PokedexInk,
                     fontSize = 13.sp,
                     fontWeight = FontWeight.ExtraBold,
@@ -816,23 +907,8 @@ fun BossBestTeamCard(
                 }
             }
 
-            Row(
-                modifier = Modifier.horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                listOf(1 to "T1", 3 to "T3", 4 to "T4/Mega", 5 to "T5", 6 to "T6").forEach { (t, lbl) ->
-                    FilterChip(
-                        selected = selectedTier == t,
-                        onClick = { selectedTier = t },
-                        label = { Text(lbl, fontSize = 10.sp) },
-                    )
-                }
-                FilterChip(
-                    selected = weatherBoost,
-                    onClick = { weatherBoost = !weatherBoost },
-                    label = { Text("Weather +20%", fontSize = 10.sp) },
-                )
+            if (verdict.team.size < minOf(6, savedPokemon.size)) {
+                Text("Only saved moves count. Check incomplete entries in Pokébox.", color = PokedexMuted, fontSize = 11.sp)
             }
 
             Text(
@@ -890,6 +966,7 @@ fun BossBestTeamCard(
                 }
             }
 
+            MegaPicker(bossSpecies, speciesById, verdict.team)
             HorizontalDivider(color = PokedexBorder)
 
             Row(
@@ -898,6 +975,7 @@ fun BossBestTeamCard(
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
                 TextButton(
+                    enabled = !loadingPb && bossSpecies.pokebattlerId != null,
                     onClick = {
                         val pbId = bossSpecies.pokebattlerId ?: return@TextButton
                         loadingPb = true
@@ -912,7 +990,7 @@ fun BossBestTeamCard(
                     contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
                 ) {
                     Text(
-                        text = if (loadingPb) "Loading Pokébattler..." else "Fetch Live Pokébattler Top 6",
+                        text = if (loadingPb) "Loading Pokébattler..." else "Pokébattler Top 6 · no weather",
                         fontSize = 11.sp,
                         fontWeight = FontWeight.SemiBold,
                     )
@@ -948,7 +1026,7 @@ private fun MoveSelectorDropdown(
     selectedMoveId: String?,
     moveIds: List<String>,
     movesById: Map<String, MoveData>,
-    onSelect: (String) -> Unit,
+    onSelect: (String?) -> Unit,
 ) {
     var expanded by remember { mutableStateOf(false) }
     val selectedName = selectedMoveId?.let { movesById[it]?.displayName } ?: "Select $label"
@@ -972,6 +1050,7 @@ private fun MoveSelectorDropdown(
             }
         }
         DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+            DropdownMenuItem(text = { Text("Unknown") }, onClick = { onSelect(null); expanded = false })
             moveIds.forEach { id ->
                 val display = movesById[id]?.displayName ?: id
                 DropdownMenuItem(
@@ -996,6 +1075,25 @@ private fun IvSliderRow(label: String, value: Int, onChange: (Int) -> Unit) {
             valueRange = 0f..15f,
             steps = 14,
             modifier = Modifier.weight(1f),
+        )
+    }
+}
+
+@Composable
+private fun DetailRow(label: String, value: String) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(label, color = PokedexMuted, fontSize = 11.sp)
+        Text(
+            text = value,
+            color = PokedexInk,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
         )
     }
 }

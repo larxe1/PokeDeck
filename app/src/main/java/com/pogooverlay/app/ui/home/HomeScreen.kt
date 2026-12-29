@@ -77,7 +77,11 @@ import com.pogooverlay.app.core.data.RaidBossEntry
 import com.pogooverlay.app.core.data.SpeciesMatchResult
 import com.pogooverlay.app.core.data.TypeEffectivenessChart
 import com.pogooverlay.app.core.pokebox.MoveData
+import com.pogooverlay.app.core.pokebox.BattleSettings
 import com.pogooverlay.app.core.pokebox.SavedPokemon
+import com.pogooverlay.app.core.update.AppUpdateState
+import com.pogooverlay.app.core.update.RemoteReleaseInfo
+import com.pogooverlay.app.ui.components.AppUpdateCard
 import com.pogooverlay.app.ui.components.PokemonSprite
 import com.pogooverlay.app.ui.components.TypeChip
 import com.pogooverlay.app.ui.components.TypeDot
@@ -100,9 +104,10 @@ import java.util.Date
 import java.util.Locale
 
 private enum class HomeTab(val label: String) {
-    RAIDS("Today's Raids"),
-    POKEBOX("My Pokébox"),
-    SETUP("Setup & Status"),
+    RAIDS("Raids"),
+    ROCKET("Rocket"),
+    POKEBOX("Pokébox"),
+    SETUP("Setup"),
 }
 
 private data class PreviewBoss(
@@ -113,7 +118,8 @@ private data class PreviewBoss(
     val types: List<PokemonType>,
     val subtitle: String? = null,
     val species: PokemonSpecies? = null,
-    val raidTierHint: Int = 5,
+    val battle: BattleSettings = BattleSettings(),
+    val raid: RaidBossEntry? = null,
     val alternateForms: List<PokemonSpecies> = emptyList(),
 )
 
@@ -131,12 +137,25 @@ fun HomeScreen(
     hasNotificationPermission: Boolean,
     needsNotificationPermission: Boolean,
     matcher: PokemonNameMatcher,
+    currentVersionName: String = "0.3.0",
+    currentVersionCode: Long = 4L,
+    updateState: AppUpdateState = AppUpdateState.Idle,
+    rocketLineupsRevision: String? = null,
+    rocketLineupsDownloadedMs: Long? = null,
+    rocketMovesDownloadedMs: Long? = null,
+    rocketFeedMessage: String? = null,
     onRefreshRaids: () -> Unit,
     onSavePokemon: (SavedPokemon) -> Unit,
     onDeletePokemon: (String) -> Unit,
     onRequestOverlayPermission: () -> Unit,
     onRequestNotificationPermission: () -> Unit,
     onToggleDebugAnnotatedCapture: (Boolean) -> Unit,
+    onCheckForUpdate: () -> Unit = {},
+    onStartUpdate: (RemoteReleaseInfo) -> Unit = {},
+    onCancelUpdateDownload: () -> Unit = {},
+    onRetryCachedInstall: () -> Unit = {},
+    onConfirmPendingInstall: () -> Unit = {},
+    onOpenFallbackInstaller: () -> Unit = {},
     onActivateOverlay: () -> Unit,
     onStartManualOnly: () -> Unit,
     onStopOverlay: () -> Unit,
@@ -177,35 +196,46 @@ fun HomeScreen(
                 .fillMaxWidth()
                 .background(heroColor),
         ) {
-            HeroHeader(
-                previewBoss = previewBoss,
-                heroContentColor = heroContentColor,
-                overlayState = overlayState,
-                activeRaidCount = activeRaids.size,
-                speciesCount = species.size,
-                savedPokemon = savedPokemon,
-                speciesById = speciesById,
-                movesById = movesById,
-                showAvoidExpanded = showAvoidExpanded,
-                onToggleAvoid = { showAvoidExpanded = !showAvoidExpanded },
-                onSelectForm = { form ->
-                    previewBoss = PreviewBoss(
-                        id = "species:${form.speciesId}",
-                        displayName = form.speciesName,
-                        dex = form.dex,
-                        spriteFile = form.spriteFile,
-                        types = form.parsedTypes(),
-                        subtitle = form.formLabel()?.let { "Form: $it" },
-                        species = form,
-                        raidTierHint = previewBoss?.raidTierHint ?: 5,
-                        alternateForms = previewBoss?.alternateForms.orEmpty(),
-                    )
-                },
-                onClearPreview = {
-                    previewBoss = null
-                    showAvoidExpanded = false
-                },
-            )
+            if (selectedTab != HomeTab.RAIDS) {
+                CompactStatusHeader(
+                    heroContentColor = heroContentColor,
+                    overlayState = overlayState,
+                )
+            } else {
+                HeroHeader(
+                    previewBoss = previewBoss,
+                    heroContentColor = heroContentColor,
+                    overlayState = overlayState,
+                    activeRaidCount = activeRaids.size,
+                    speciesCount = species.size,
+                    savedPokemon = savedPokemon,
+                    speciesById = speciesById,
+                    movesById = movesById,
+                    showAvoidExpanded = showAvoidExpanded,
+                    onToggleAvoid = { showAvoidExpanded = !showAvoidExpanded },
+                    onSelectForm = { form ->
+                        previewBoss = PreviewBoss(
+                            id = "species:${form.speciesId}",
+                            displayName = form.speciesName,
+                            dex = form.dex,
+                            spriteFile = form.spriteFile,
+                            types = form.parsedTypes(),
+                            subtitle = form.formLabel()?.let { "Form: $it" },
+                            species = form,
+                            battle = previewBoss?.battle ?: BattleSettings.infer(form.speciesName),
+                            raid = previewBoss?.raid?.takeIf { previewBoss?.species?.speciesId == form.speciesId },
+                            alternateForms = previewBoss?.alternateForms.orEmpty(),
+                        )
+                    },
+                    onClearPreview = {
+                        previewBoss = null
+                        showAvoidExpanded = false
+                    },
+                )
+            }
+
+            val showUpdateDot = updateState is AppUpdateState.Available ||
+                updateState is AppUpdateState.UserConfirmationRequired
 
             Surface(
                 modifier = Modifier
@@ -217,10 +247,12 @@ fun HomeScreen(
                 Column(modifier = Modifier.fillMaxSize()) {
                     UnderlineTabs(
                         selectedTab = selectedTab,
+                        showSetupBadge = showUpdateDot,
                         onSelectTab = { selectedTab = it },
                     )
 
                     when (selectedTab) {
+                        HomeTab.ROCKET -> com.pogooverlay.app.ui.rocket.RocketPanel()
                         HomeTab.RAIDS -> TodayRaidsContent(
                             searchQuery = searchQuery,
                             onSearchQueryChange = { searchQuery = it },
@@ -234,13 +266,6 @@ fun HomeScreen(
                             onSelectRaid = { raid, matched ->
                                 val raidTypes = raid.types.mapNotNull { PokemonType.fromApiKey(it) }
                                     .ifEmpty { matched?.species?.parsedTypes().orEmpty() }
-                                val tierHint = when {
-                                    raid.tier.contains("1") -> 1
-                                    raid.tier.contains("3") -> 3
-                                    raid.tier.contains("Mega", ignoreCase = true) || raid.tier.contains("4") -> 4
-                                    raid.tier.contains("Primal", ignoreCase = true) || raid.tier.contains("6") -> 6
-                                    else -> 5
-                                }
                                 previewBoss = PreviewBoss(
                                     id = "raid:${raid.name}:${raid.tier}",
                                     displayName = raid.name,
@@ -249,7 +274,8 @@ fun HomeScreen(
                                     types = raidTypes,
                                     subtitle = formatRaidSubtitle(raid),
                                     species = matched?.species,
-                                    raidTierHint = tierHint,
+                                    battle = BattleSettings.infer(raid.tier + " " + raid.name),
+                                    raid = raid,
                                     alternateForms = matched?.alternateForms.orEmpty(),
                                 )
                                 showAvoidExpanded = false
@@ -263,7 +289,7 @@ fun HomeScreen(
                                     types = chosen.parsedTypes(),
                                     subtitle = chosen.formLabel()?.let { "Form: $it" },
                                     species = chosen,
-                                    raidTierHint = 5,
+                                    battle = BattleSettings.infer(chosen.speciesName),
                                     alternateForms = matcher.getFormsForSpecies(chosen),
                                 )
                                 showAvoidExpanded = false
@@ -290,10 +316,23 @@ fun HomeScreen(
                             lastError = lastError,
                             debugSaveAnnotatedCapture = overlayState.debugSaveAnnotatedCapture,
                             lastDebugCapturePath = overlayState.lastDebugCapturePath,
+                            currentVersionName = currentVersionName,
+                            currentVersionCode = currentVersionCode,
+                            updateState = updateState,
+                            rocketLineupsRevision = rocketLineupsRevision,
+                            rocketLineupsDownloadedMs = rocketLineupsDownloadedMs,
+                            rocketMovesDownloadedMs = rocketMovesDownloadedMs,
+                            rocketFeedMessage = rocketFeedMessage,
                             onRequestOverlayPermission = onRequestOverlayPermission,
                             onRequestNotificationPermission = onRequestNotificationPermission,
                             onRefreshRaids = onRefreshRaids,
                             onToggleDebugAnnotatedCapture = onToggleDebugAnnotatedCapture,
+                            onCheckForUpdate = onCheckForUpdate,
+                            onStartUpdate = onStartUpdate,
+                            onCancelUpdateDownload = onCancelUpdateDownload,
+                            onRetryCachedInstall = onRetryCachedInstall,
+                            onConfirmPendingInstall = onConfirmPendingInstall,
+                            onOpenFallbackInstaller = onOpenFallbackInstaller,
                         )
                     }
                 }
@@ -306,6 +345,41 @@ fun HomeScreen(
             onStartManualOnly = onStartManualOnly,
             onStopOverlay = onStopOverlay,
         )
+    }
+}
+
+@Composable
+private fun CompactStatusHeader(
+    heroContentColor: Color,
+    overlayState: OverlayRuntimeState,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .statusBarsPadding()
+            .padding(horizontal = 20.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                text = "PoGo Raid Overlay",
+                color = heroContentColor.copy(alpha = 0.88f),
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                softWrap = false,
+            )
+            StatusPill(
+                isRunning = overlayState.isRunning,
+                overlayMode = overlayState.overlayMode,
+                hasMediaProjection = overlayState.hasMediaProjection,
+                heroContentColor = heroContentColor,
+            )
+        }
     }
 }
 
@@ -595,7 +669,8 @@ private fun HeroHeader(
                 Surface(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .heightIn(max = 260.dp),
+                        .heightIn(max = (androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp.dp - 380.dp)
+                            .coerceIn(120.dp, 236.dp)),
                     shape = RoundedCornerShape(20.dp),
                     color = PokedexSurface,
                     shadowElevation = 2.dp,
@@ -617,7 +692,8 @@ private fun HeroHeader(
                                 savedPokemon = savedPokemon,
                                 speciesById = speciesById,
                                 movesById = movesById,
-                                initialTier = previewBoss.raidTierHint,
+                                initial = previewBoss.battle,
+                                raid = previewBoss.raid,
                             )
                         }
                     }
@@ -638,6 +714,7 @@ private fun StatusPill(
         !isRunning -> "Idle"
         !hasMediaProjection -> "Manual"
         overlayMode == OverlayMode.RAID -> "Raid Mode"
+        overlayMode == OverlayMode.ROCKET -> "Rocket Mode"
         else -> "Scan Mode"
     }
     val dotColor = if (isRunning) PokedexSuccess else heroContentColor.copy(alpha = 0.55f)
@@ -686,29 +763,44 @@ private fun HeroStatChip(
 @Composable
 private fun UnderlineTabs(
     selectedTab: HomeTab,
+    showSetupBadge: Boolean = false,
     onSelectTab: (HomeTab) -> Unit,
 ) {
     Column(modifier = Modifier.fillMaxWidth()) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 20.dp, vertical = 2.dp),
-            horizontalArrangement = Arrangement.spacedBy(24.dp),
+                .padding(horizontal = 16.dp, vertical = 2.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
         ) {
             HomeTab.entries.forEach { tab ->
                 val isSelected = tab == selectedTab
                 Column(
                     modifier = Modifier
                         .clickable { onSelectTab(tab) }
-                        .padding(top = 14.dp),
+                        .weight(1f)
+                        .padding(top = 14.dp, start = 2.dp, end = 2.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
-                    Text(
-                        text = tab.label,
-                        color = if (isSelected) PokedexInk else PokedexMuted,
-                        fontSize = 14.sp,
-                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Text(
+                            text = tab.label,
+                            color = if (isSelected) PokedexInk else PokedexMuted,
+                            fontSize = 14.sp,
+                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        if (tab == HomeTab.SETUP && showSetupBadge) {
+                            Canvas(modifier = Modifier.size(6.dp)) {
+                                drawCircle(color = PokedexSuccess)
+                            }
+                        }
+                    }
                     Spacer(modifier = Modifier.height(10.dp))
                     Box(
                         modifier = Modifier
@@ -859,7 +951,7 @@ private fun TodayRaidsContent(
                         modifier = Modifier.size(16.dp),
                     )
                     Text(
-                        text = "Offline fallback active ($lastError)",
+                        text = "Offline fallback • ScrapedDuck snapshot ($lastError)",
                         color = PokedexMuted,
                         fontSize = 11.sp,
                         maxLines = 2,
@@ -891,9 +983,17 @@ private fun TodayRaidsContent(
                             letterSpacing = 0.6.sp,
                         )
                         Text(
-                            text = lastRaidsRefreshEpochMs?.let { "Live • ${formatTime(it)}" } ?: "Bundled snapshot",
+                            text = when {
+                                lastRaidsRefreshEpochMs != null && lastError != null ->
+                                    "ScrapedDuck (cached) • ${formatDateTime(lastRaidsRefreshEpochMs)}"
+                                lastRaidsRefreshEpochMs != null ->
+                                    "ScrapedDuck • ${formatDateTime(lastRaidsRefreshEpochMs)}"
+                                else -> "ScrapedDuck snapshot"
+                            },
                             color = PokedexMuted,
                             fontSize = 11.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
                 }
@@ -1193,10 +1293,23 @@ private fun SetupStatusContent(
     lastError: String?,
     debugSaveAnnotatedCapture: Boolean,
     lastDebugCapturePath: String?,
+    currentVersionName: String,
+    currentVersionCode: Long,
+    updateState: AppUpdateState,
+    rocketLineupsRevision: String?,
+    rocketLineupsDownloadedMs: Long?,
+    rocketMovesDownloadedMs: Long?,
+    rocketFeedMessage: String?,
     onRequestOverlayPermission: () -> Unit,
     onRequestNotificationPermission: () -> Unit,
     onRefreshRaids: () -> Unit,
     onToggleDebugAnnotatedCapture: (Boolean) -> Unit,
+    onCheckForUpdate: () -> Unit,
+    onStartUpdate: (RemoteReleaseInfo) -> Unit,
+    onCancelUpdateDownload: () -> Unit,
+    onRetryCachedInstall: () -> Unit,
+    onConfirmPendingInstall: () -> Unit,
+    onOpenFallbackInstaller: () -> Unit,
 ) {
     val linkedSpritesCount = remember(species) {
         species.count { !it.spriteFile.isNullOrBlank() }
@@ -1209,6 +1322,18 @@ private fun SetupStatusContent(
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
+        AppUpdateCard(
+            currentVersion = currentVersionName,
+            currentBuild = currentVersionCode,
+            updateState = updateState,
+            onCheckForUpdate = onCheckForUpdate,
+            onStartUpdate = onStartUpdate,
+            onCancelDownload = onCancelUpdateDownload,
+            onRetryCachedInstall = onRetryCachedInstall,
+            onConfirmPendingInstall = onConfirmPendingInstall,
+            onOpenFallbackInstaller = onOpenFallbackInstaller,
+        )
+
         StatusCard(
             title = "Draw Over Other Apps",
             description = "Required so the floating edge pill, quick drawer, and weakness banner appear above Pokémon GO.",
@@ -1245,14 +1370,14 @@ private fun SetupStatusContent(
         StatusCard(
             title = "Live Raid Feed",
             description = buildString {
-                append("$activeRaidsCount active raid bosses loaded")
+                append("$activeRaidsCount active raid bosses • Source: ScrapedDuck")
                 if (lastRaidsRefreshEpochMs != null) {
-                    append(" • Updated at ${formatTime(lastRaidsRefreshEpochMs)}")
+                    append("\nLast refreshed: ${formatDateTime(lastRaidsRefreshEpochMs)}")
                 } else {
-                    append(" • Using bundled ScrapedDuck snapshot")
+                    append("\nUsing bundled ScrapedDuck offline snapshot")
                 }
                 if (lastError != null) {
-                    append("\nLast error: $lastError")
+                    append("\nOffline fallback: $lastError")
                 }
             },
             badgeLabel = when {
@@ -1265,6 +1390,27 @@ private fun SetupStatusContent(
             actionLabel = if (isRefreshing) "Refreshing..." else "Refresh",
             actionEnabled = !isRefreshing,
             onAction = onRefreshRaids,
+        )
+
+        StatusCard(
+            title = "Rocket & Move Data",
+            description = buildString {
+                append("Source: Leek Duck (rocket lineups) & PoGoAPI (moves)")
+                rocketLineupsDownloadedMs?.let {
+                    append("\nLineups updated: ${formatDateTime(it)}")
+                } ?: append("\nLineups: bundled offline snapshot")
+                rocketLineupsRevision?.takeIf { it.isNotBlank() }?.let { rev ->
+                    append(" (rev ${rev.take(10)})")
+                }
+                rocketMovesDownloadedMs?.let {
+                    append("\nMoves updated: ${formatDateTime(it)}")
+                }
+                rocketFeedMessage?.takeIf { it.isNotBlank() }?.let { msg ->
+                    append("\n$msg")
+                }
+            },
+            badgeLabel = if (rocketLineupsDownloadedMs != null) "Synced" else "Bundled",
+            isHealthy = true,
         )
 
         DebugCaptureToggleCard(
@@ -1558,7 +1704,7 @@ private fun formatRaidSubtitle(raid: RaidBossEntry): String {
     return parts.joinToString(" • ")
 }
 
-private fun formatTime(epochMs: Long): String {
-    val formatter = SimpleDateFormat("HH:mm", Locale.getDefault())
+private fun formatDateTime(epochMs: Long): String {
+    val formatter = SimpleDateFormat("MMM d, HH:mm", Locale.getDefault())
     return formatter.format(Date(epochMs))
 }

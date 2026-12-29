@@ -17,11 +17,13 @@ import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.os.SystemClock
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
 import android.provider.Settings
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
 import androidx.compose.animation.AnimatedVisibility
@@ -81,6 +83,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -89,6 +92,12 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import com.pogooverlay.app.PoGoOverlayApp
+import com.pogooverlay.app.core.rocket.RocketClue
+import com.pogooverlay.app.ui.rocket.RocketPanel
+import com.pogooverlay.app.core.pokebox.BattleSettings
+import com.pogooverlay.app.core.pokebox.Format
+import com.pogooverlay.app.core.pokebox.GameWeather
+import com.pogooverlay.app.ui.pokebox.BattleControls
 import com.pogooverlay.app.R
 import com.pogooverlay.app.core.capture.CaptureDebugAnnotator
 import com.pogooverlay.app.core.capture.CaptureDebugOverlayData
@@ -207,8 +216,12 @@ class OverlayService : Service() {
     private var drawerParams: WindowManager.LayoutParams? = null
 
     private var messageClearJob: Job? = null
+    private var bannerVisibilityJob: Job? = null
+    private var lastOutsideDismissElapsedMs: Long = 0L
 
     private val _isDrawerOpen = MutableStateFlow(false)
+    private var rocketResult by mutableStateOf<RocketClue?>(null)
+    private var missedRocket by mutableStateOf(false)
     private val isDrawerOpen: StateFlow<Boolean> = _isDrawerOpen.asStateFlow()
 
     @Volatile
@@ -461,21 +474,42 @@ class OverlayService : Service() {
                         onDrag = { dx, dy ->
                             updateEdgePillPosition(dx, dy)
                         },
-                        onToggleOverlayMode = {
-                            toggleOverlayMode()
+                        onSelectMode = { targetMode ->
+                            selectOverlayMode(targetMode, closeDrawer = true)
                         },
                         onManualCapture = {
                             triggerManualCapture()
                         },
                         onToggleDrawer = {
+                            if (!drawerOpen &&
+                                SystemClock.elapsedRealtime() - lastOutsideDismissElapsedMs < 250L
+                            ) {
+                                return@CompactEdgePillOverlay
+                            }
                             setDrawerOpen(!drawerOpen)
                         },
                         onTapStatusPill = { displayedMessage ->
-                            if (runtimeState.overlayMode == OverlayMode.RAID &&
-                                displayedMessage.contains("pick boss", ignoreCase = true)
-                            ) {
-                                OverlayStateHolder.clearScanMessage()
-                                setDrawerOpen(true)
+                            when (runtimeState.overlayMode) {
+                                OverlayMode.ROCKET -> {
+                                    OverlayStateHolder.clearScanMessage()
+                                    setDrawerOpen(true)
+                                }
+
+                                OverlayMode.RAID -> {
+                                    if (displayedMessage.contains("pick boss", ignoreCase = true) ||
+                                        displayedMessage.contains("drawer", ignoreCase = true)
+                                    ) {
+                                        OverlayStateHolder.clearScanMessage()
+                                        setDrawerOpen(true)
+                                    }
+                                }
+
+                                OverlayMode.SCAN -> {
+                                    if (displayedMessage.contains("drawer", ignoreCase = true)) {
+                                        OverlayStateHolder.clearScanMessage()
+                                        setDrawerOpen(true)
+                                    }
+                                }
                             }
                         },
                         onDismissStatus = {
@@ -527,9 +561,30 @@ class OverlayService : Service() {
                     val allSpecies by repository.species.collectAsState()
                     val speciesById = remember(allSpecies) { allSpecies.associateBy { it.speciesId } }
                     val banner = runtimeState.activeRaidBoss
-                    if (banner != null && runtimeState.isRaidCardVisible) {
+                    val raids by repository.activeRaids.collectAsState()
+                    val indexedRaids = remember(raids, allSpecies) {
+                        val matcher = repository.getMatcher()
+                        raids.map { entry ->
+                            val resolved = matcher.matchText(entry.name, raids)
+                            IndexedRaidEntry(
+                                entry = entry,
+                                speciesId = resolved?.species?.speciesId,
+                                normalizedName = normalizeRaidLookup(entry.name),
+                                isShadow = isShadowContext(entry.name, entry.tier),
+                                isMega = isMegaContext(entry.name, entry.tier)
+                            )
+                        }
+                    }
+                    if (banner != null &&
+                        runtimeState.isRaidCardVisible &&
+                        runtimeState.overlayMode == OverlayMode.RAID
+                    ) {
+                        val raid = remember(indexedRaids, banner.match) {
+                            resolveActiveRaidEntry(indexedRaids, banner.match)
+                        }
                         RaidOverlayCard(
                             banner = banner,
+                            raid = raid,
                             activeTab = runtimeState.activeRaidTab,
                             savedPokemon = savedPokemon,
                             speciesById = speciesById,
@@ -558,10 +613,13 @@ class OverlayService : Service() {
             windowManager.addView(view, params)
             bannerView = view
 
-            serviceScope.launch {
+            bannerVisibilityJob?.cancel()
+            bannerVisibilityJob = serviceScope.launch {
                 OverlayStateHolder.state.collect { state ->
                     if (!isHidingForCapture) {
-                        val shouldBeVisible = state.activeRaidBoss != null && state.isRaidCardVisible
+                        val shouldBeVisible = state.overlayMode == OverlayMode.RAID &&
+                            state.activeRaidBoss != null &&
+                            state.isRaidCardVisible
                         val targetVisibility = if (shouldBeVisible) View.VISIBLE else View.GONE
                         if (view.visibility != targetVisibility) {
                             view.visibility = targetVisibility
@@ -599,6 +657,15 @@ class OverlayService : Service() {
         val view = ComposeView(this).apply {
             owner.attachToView(this)
             visibility = View.GONE
+            setOnTouchListener { _, event ->
+                if (event?.action == MotionEvent.ACTION_OUTSIDE && _isDrawerOpen.value) {
+                    lastOutsideDismissElapsedMs = SystemClock.elapsedRealtime()
+                    setDrawerOpen(false)
+                    true
+                } else {
+                    false
+                }
+            }
             setContent {
                 PoGoOverlayTheme {
                     val drawerOpen by isDrawerOpen.collectAsState()
@@ -606,8 +673,44 @@ class OverlayService : Service() {
                     val isRefreshing by repository.isRefreshing.collectAsState()
                     val allSpecies by repository.species.collectAsState()
 
-                    if (drawerOpen) {
+                    val runtime by OverlayStateHolder.state.collectAsState()
+                    val screenHeightDp = LocalConfiguration.current.screenHeightDp
+                    if (drawerOpen && runtime.overlayMode == OverlayMode.ROCKET) {
+                        val maxRocketHeight = (screenHeightDp * 0.68f).dp.coerceIn(280.dp, 460.dp)
+                        Surface(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(12.dp)
+                                .heightIn(max = maxRocketHeight),
+                            shape = RoundedCornerShape(22.dp),
+                            color = Color.White,
+                            border = BorderStroke(1.dp, Color(0xFFECEFF4)),
+                            shadowElevation = 12.dp
+                        ) {
+                            Column(modifier = Modifier.fillMaxWidth()) {
+                                OverlayModeBar(
+                                    currentMode = runtime.overlayMode,
+                                    isScanningNow = runtime.isScanningNow,
+                                    onSelectMode = { mode ->
+                                        selectOverlayMode(mode, closeDrawer = false)
+                                    },
+                                    modifier = Modifier.padding(start = 12.dp, end = 12.dp, top = 10.dp)
+                                )
+                                RocketPanel(
+                                    initial = rocketResult,
+                                    onClose = { setDrawerOpen(false) },
+                                    missed = missedRocket,
+                                    onStopOverlay = { stopOverlayService() }
+                                )
+                            }
+                        }
+                    } else if (drawerOpen) {
                         QuickDrawerOverlay(
+                            currentMode = runtime.overlayMode,
+                            isScanningNow = runtime.isScanningNow,
+                            onSelectMode = { mode ->
+                                selectOverlayMode(mode, closeDrawer = false)
+                            },
                             activeRaids = activeRaids,
                             allSpecies = allSpecies,
                             isRefreshingRaids = isRefreshing,
@@ -620,11 +723,11 @@ class OverlayService : Service() {
                                 val match = repository.getMatcher().matchText(raid.name, activeRaids)
                                 if (match != null) {
                                     if (OverlayStateHolder.state.value.overlayMode != OverlayMode.RAID) {
-                                        captureSessionManager.reset()
-                                        OverlayStateHolder.setOverlayMode(OverlayMode.RAID)
+                                        OverlayStateHolder.update { it.copy(overlayMode = OverlayMode.RAID) }
                                     }
                                     raidFlowCoordinator.setManualBoss(match)
                                     OverlayStateHolder.showRaidPreviewBoss(match)
+                                    syncBannerWindowVisibility()
                                     scheduleTransientMessageClear("Detected ${match.displayTitle}")
                                     setDrawerOpen(false)
                                 }
@@ -632,11 +735,11 @@ class OverlayService : Service() {
                             onSelectSpecies = { species ->
                                 val forms = repository.getMatcher().getFormsForSpecies(species)
                                 if (OverlayStateHolder.state.value.overlayMode != OverlayMode.RAID) {
-                                    captureSessionManager.reset()
-                                    OverlayStateHolder.setOverlayMode(OverlayMode.RAID)
+                                    OverlayStateHolder.update { it.copy(overlayMode = OverlayMode.RAID) }
                                 }
                                 val match = OverlayStateHolder.showManualSpecies(species, forms)
                                 raidFlowCoordinator.setManualBoss(match)
+                                syncBannerWindowVisibility()
                                 scheduleTransientMessageClear("Selected ${match.displayTitle}")
                                 setDrawerOpen(false)
                             },
@@ -668,6 +771,10 @@ class OverlayService : Service() {
     }
 
     private fun setDrawerOpen(open: Boolean) {
+        if (!open) {
+            rocketResult = null
+            missedRocket = false
+        }
         _isDrawerOpen.value = open
         if (!isHidingForCapture) {
             syncDrawerWindowVisibility(open)
@@ -677,8 +784,13 @@ class OverlayService : Service() {
     private fun syncBannerWindowVisibility() {
         val view = bannerView ?: return
         val state = OverlayStateHolder.state.value
-        val shouldBeVisible = state.activeRaidBoss != null && state.isRaidCardVisible
-        view.visibility = if (shouldBeVisible) View.VISIBLE else View.GONE
+        val shouldBeVisible = state.overlayMode == OverlayMode.RAID &&
+            state.activeRaidBoss != null &&
+            state.isRaidCardVisible
+        val targetVisibility = if (shouldBeVisible) View.VISIBLE else View.GONE
+        if (view.visibility != targetVisibility) {
+            view.visibility = targetVisibility
+        }
     }
 
     private fun syncDrawerWindowVisibility(visible: Boolean) {
@@ -713,13 +825,37 @@ class OverlayService : Service() {
         }
     }
 
-    private fun toggleOverlayMode() {
-        val currentMode = OverlayStateHolder.state.value.overlayMode
-        val nextMode = if (currentMode == OverlayMode.RAID) OverlayMode.SCAN else OverlayMode.RAID
+    private fun selectOverlayMode(targetMode: OverlayMode, closeDrawer: Boolean = true) {
+        val currentState = OverlayStateHolder.state.value
+        if (currentState.isScanningNow) return
+        if (currentState.overlayMode == targetMode) {
+            if (closeDrawer && targetMode != OverlayMode.ROCKET) {
+                setDrawerOpen(false)
+            }
+            syncBannerWindowVisibility()
+            return
+        }
+
         messageClearJob?.cancel()
-        captureSessionManager.reset()
-        raidFlowCoordinator.clearActiveBoss()
-        OverlayStateHolder.setOverlayMode(nextMode)
+        if (targetMode != OverlayMode.ROCKET) {
+            rocketResult = null
+            missedRocket = false
+        }
+
+        OverlayStateHolder.update { state ->
+            state.copy(
+                overlayMode = targetMode,
+                isRaidCardVisible = targetMode == OverlayMode.RAID && state.activeRaidBoss != null,
+                lastScanMessage = null
+            )
+        }
+        syncBannerWindowVisibility()
+
+        when {
+            closeDrawer -> setDrawerOpen(false)
+            targetMode == OverlayMode.ROCKET -> setDrawerOpen(true)
+            else -> syncDrawerWindowVisibility(_isDrawerOpen.value)
+        }
     }
 
     private fun handleDismissStatusPill() {
@@ -735,6 +871,10 @@ class OverlayService : Service() {
     private fun triggerManualCapture() {
         val state = OverlayStateHolder.state.value
         if (!state.hasMediaProjection || !captureEngine.hasActiveProjection) {
+            if (state.overlayMode == OverlayMode.ROCKET) {
+                setDrawerOpen(true)
+                return
+            }
             showTransientScanMessage("No capture — try ≡ Drawer")
             setDrawerOpen(true)
             return
@@ -781,9 +921,15 @@ class OverlayService : Service() {
             var debugAppraisal: AppraisalIvParseResult? = null
             var debugMoveLines: List<OcrLine> = emptyList()
 
-            // Strictly route by OverlayMode (RAID vs SCAN — zero cross-mode leakage)
+            // Run exactly one parser; Rocket dialogue never enters the box or raid flow.
             val routeResult = CapturePipelineRouter.dispatch(
                 mode = activeMode,
+                onRocket = {
+                    val rawText = lines.joinToString(" ") { it.text }
+                    withContext(Dispatchers.Default) {
+                        RocketClue.decode(rawText)
+                    }
+                },
                 onRaid = {
                     raidFlowCoordinator.handleCapturedLines(lines)
                 },
@@ -799,6 +945,11 @@ class OverlayService : Service() {
             )
 
             when (routeResult) {
+                is CaptureRouteResult.Rocket -> {
+                    rocketResult = routeResult.clue
+                    missedRocket = routeResult.clue == null
+                    setDrawerOpen(true)
+                }
                 is CaptureRouteResult.Raid -> {
                     when (val action = routeResult.result) {
                         is RaidCaptureAction.ShowPreviewWeaknesses -> {
@@ -939,6 +1090,9 @@ class OverlayService : Service() {
 
     override fun onDestroy() {
         messageClearJob?.cancel()
+        messageClearJob = null
+        bannerVisibilityJob?.cancel()
+        bannerVisibilityJob = null
         serviceScope.cancel()
 
         unregisterScreenStateReceiver()
@@ -968,12 +1122,19 @@ class OverlayService : Service() {
 
     private fun removeOverlayWindow(view: ComposeView?, owner: OverlayLifecycleOwner?) {
         if (view != null) {
+            view.setOnTouchListener(null)
             try {
-                windowManager.removeViewImmediate(view)
+                view.disposeComposition()
             } catch (_: Throwable) {
+            }
+            if (view.isAttachedToWindow || view.windowToken != null) {
                 try {
-                    windowManager.removeView(view)
+                    windowManager.removeViewImmediate(view)
                 } catch (_: Throwable) {
+                    try {
+                        windowManager.removeView(view)
+                    } catch (_: Throwable) {
+                    }
                 }
             }
         }
@@ -1030,7 +1191,7 @@ class OverlayService : Service() {
                     "PoGo Raid Overlay Service",
                     NotificationManager.IMPORTANCE_LOW
                 ).apply {
-                    description = "Active while the Pokémon GO Raid & Pokébox overlay is running"
+                    description = "Active while the Pokémon GO Raid, Scan & Rocket overlay is running"
                     setShowBadge(false)
                 }
                 manager.createNotificationChannel(channel)
@@ -1062,7 +1223,7 @@ class OverlayService : Service() {
         return NotificationCompat.Builder(this, NOTIFICATION_CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_notification)
             .setContentTitle(getString(R.string.app_name))
-            .setContentText("Manual Raid & Scan overlay is active")
+            .setContentText("Raid, Scan & Rocket overlay is active")
             .setContentIntent(openPendingIntent)
             .setOngoing(true)
             .setPriority(NotificationCompat.PRIORITY_LOW)
@@ -1080,12 +1241,14 @@ private fun CompactEdgePillOverlay(
     state: OverlayRuntimeState,
     isDrawerOpen: Boolean,
     onDrag: (Float, Float) -> Unit,
-    onToggleOverlayMode: () -> Unit,
+    onSelectMode: (OverlayMode) -> Unit,
     onManualCapture: () -> Unit,
     onToggleDrawer: () -> Unit,
     onTapStatusPill: (String) -> Unit,
     onDismissStatus: () -> Unit
 ) {
+    var showModeMenu by remember { mutableStateOf(false) }
+
     Column(
         horizontalAlignment = Alignment.Start
     ) {
@@ -1107,21 +1270,20 @@ private fun CompactEdgePillOverlay(
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
                 modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp)
             ) {
-                // [Raid] / [Scan] 1-tap mode toggle chip
-                val isRaidMode = state.overlayMode == OverlayMode.RAID
-                val modeBg = if (isRaidMode) Color(0xFFF7CF31) else Color(0xFF10B981)
-                val modeFg = if (isRaidMode) Color(0xFF1A1C20) else Color(0xFFFFFFFF)
+                // Direct 1-tap mode switcher toggle (keeps pill compact when collapsed)
+                val modeBg = overlayModeColor(state.overlayMode)
+                val modeFg = overlayModeTextColor(state.overlayMode)
 
                 Box(
                     contentAlignment = Alignment.Center,
                     modifier = Modifier
                         .clip(RoundedCornerShape(999.dp))
                         .background(modeBg)
-                        .clickable { onToggleOverlayMode() }
+                        .clickable { showModeMenu = !showModeMenu }
                         .padding(horizontal = 10.dp, vertical = 5.dp)
                 ) {
                     Text(
-                        text = if (isRaidMode) "Raid" else "Scan",
+                        text = overlayModeLabel(state.overlayMode),
                         color = modeFg,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.ExtraBold
@@ -1136,7 +1298,10 @@ private fun CompactEdgePillOverlay(
                         .clip(CircleShape)
                         .background(Color(0xFFF7F8FA))
                         .border(1.dp, Color(0xFFECEFF4), CircleShape)
-                        .clickable(enabled = !state.isScanningNow) { onManualCapture() }
+                        .clickable(enabled = !state.isScanningNow) {
+                            showModeMenu = false
+                            onManualCapture()
+                        }
                 ) {
                     if (state.isScanningNow) {
                         CircularProgressIndicator(
@@ -1162,7 +1327,10 @@ private fun CompactEdgePillOverlay(
                         .clip(CircleShape)
                         .background(if (isDrawerOpen) Color(0xFF1A1C20) else Color(0xFFF7F8FA))
                         .border(1.dp, Color(0xFFECEFF4), CircleShape)
-                        .clickable { onToggleDrawer() }
+                        .clickable {
+                            showModeMenu = false
+                            onToggleDrawer()
+                        }
                 ) {
                     Icon(
                         imageVector = Icons.Default.Menu,
@@ -1170,6 +1338,47 @@ private fun CompactEdgePillOverlay(
                         tint = if (isDrawerOpen) Color(0xFFFFFFFF) else Color(0xFF1A1C20),
                         modifier = Modifier.size(15.dp)
                     )
+                }
+            }
+        }
+
+        AnimatedVisibility(visible = showModeMenu && !isDrawerOpen) {
+            Column {
+                Spacer(modifier = Modifier.height(4.dp))
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = Color(0xFFFFFFFF),
+                    border = BorderStroke(1.dp, Color(0xFFECEFF4)),
+                    shadowElevation = 5.dp
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(3.dp),
+                        modifier = Modifier.padding(3.dp)
+                    ) {
+                        OverlayMode.entries.forEach { mode ->
+                            val selected = mode == state.overlayMode
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(if (selected) overlayModeColor(mode) else Color.Transparent)
+                                    .clickable(enabled = !state.isScanningNow) {
+                                        showModeMenu = false
+                                        onSelectMode(mode)
+                                    }
+                                    .padding(horizontal = 9.dp, vertical = 4.dp)
+                            ) {
+                                Text(
+                                    text = overlayModeLabel(mode),
+                                    color = if (selected) overlayModeTextColor(mode) else Color(0xFF6E7582),
+                                    fontSize = 10.sp,
+                                    fontWeight = if (selected) FontWeight.ExtraBold else FontWeight.SemiBold,
+                                    maxLines = 1
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1227,6 +1436,7 @@ private fun CompactEdgePillOverlay(
 @Composable
 private fun RaidOverlayCard(
     banner: ActiveBossBanner,
+    raid: RaidBossEntry?,
     activeTab: RaidCardTab,
     savedPokemon: List<SavedPokemon>,
     speciesById: Map<String, PokemonSpecies>,
@@ -1245,13 +1455,18 @@ private fun RaidOverlayCard(
 
     var horizontalDragAccumulator by remember(speciesId) { mutableStateOf(0f) }
 
-    val verdict = remember(speciesId, savedPokemon, speciesById, movesById) {
-        RaidBattleSimulator.simulatePersonalTeam(
+    var settings by remember(banner.match, raid) {
+        mutableStateOf(BattleSettings.infer(listOfNotNull(banner.match.detectedPrefix,
+            banner.match.displayTitle, raid?.tier, raid?.name).joinToString(" ")))
+    }
+    val verdict = remember(speciesId, savedPokemon, speciesById, movesById, settings) {
+        if (!settings.standard) null else RaidBattleSimulator.simulatePersonalTeam(
             savedBox = savedPokemon,
             speciesById = speciesById,
             movesById = movesById,
             bossSpecies = banner.match.species,
-            raidTier = 5
+            raidTier = settings.tier,
+            weatherBoostTypes = settings.weather.boosted
         )
     }
 
@@ -1402,6 +1617,54 @@ private fun RaidOverlayCard(
                     }
                 }
 
+                // Concise format / tier / weather indicator visible on both tabs
+                val formatTierLabel = when (settings.format) {
+                    Format.RAID -> "T${settings.tier} Raid"
+                    Format.SHADOW -> "Shadow · T${settings.tier}"
+                    Format.SUPER -> "Super Mega"
+                    Format.MAX -> "Max Battle"
+                }
+                val weatherLabel = if (settings.weather != GameWeather.UNKNOWN) {
+                    settings.weather.label.substringBefore(" /")
+                } else {
+                    null
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(Color(0xFFF7F8FA))
+                        .clickable { onSelectTab(RaidCardTab.SUGGESTED_PARTY) }
+                        .padding(horizontal = 10.dp, vertical = 3.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = formatTierLabel,
+                        color = Color(0xFF1A1C20),
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1
+                    )
+                    if (weatherLabel != null) {
+                        Text(
+                            text = "· $weatherLabel",
+                            color = Color(0xFF047857),
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    Spacer(modifier = Modifier.weight(1f))
+                    Text(
+                        text = if (activeTab == RaidCardTab.SUGGESTED_PARTY) "Options below" else "Edit tier/weather",
+                        color = Color(0xFF6E7582),
+                        fontSize = 9.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1
+                    )
+                }
+
                 // Compact segmented tab toggle: Weaknesses | Suggested Party
                 Row(
                     modifier = Modifier
@@ -1425,7 +1688,11 @@ private fun RaidOverlayCard(
                             modifier = Modifier.weight(1f)
                         )
                         RaidCardSegmentButton(
-                            label = "Suggested Party (${verdict.team.size}/6)",
+                            label = if (verdict == null) {
+                                "Suggested Party"
+                            } else {
+                                "Suggested Party (${verdict.team.size}/6)"
+                            },
                             selected = activeTab == RaidCardTab.SUGGESTED_PARTY,
                             onClick = { onSelectTab(RaidCardTab.SUGGESTED_PARTY) },
                             modifier = Modifier.weight(1f)
@@ -1459,6 +1726,9 @@ private fun RaidOverlayCard(
                                 .padding(start = 10.dp, end = 10.dp, bottom = 8.dp),
                             verticalArrangement = Arrangement.spacedBy(5.dp)
                         ) {
+                            BattleControls(settings, { settings = it }, banner.match.species,
+                                savedPokemon, speciesById, movesById, raid)
+                            if (verdict == null) return@Column
                             if (verdict.team.isNotEmpty()) {
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
@@ -1602,7 +1872,7 @@ private fun RaidOverlayCard(
                                 ) {
                                     Text(
                                         text = if (verdict.team.isEmpty()) {
-                                            "No saved counters yet — switch pill to Scan mode or fill 6 slots with:"
+                                            "Check saved moves in Pokébox or use these attack types:"
                                         } else {
                                             "Fill remaining $remaining slot${if (remaining == 1) "" else "s"} with top weakness types:"
                                         },
@@ -1657,6 +1927,9 @@ private fun RaidCardSegmentButton(
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun QuickDrawerOverlay(
+    currentMode: OverlayMode,
+    isScanningNow: Boolean,
+    onSelectMode: (OverlayMode) -> Unit,
     activeRaids: List<RaidBossEntry>,
     allSpecies: List<PokemonSpecies>,
     isRefreshingRaids: Boolean,
@@ -1674,6 +1947,10 @@ private fun QuickDrawerOverlay(
         mutableStateOf(listOf(PokemonType.DRAGON, PokemonType.FLYING))
     }
     var showCalcAvoid by remember { mutableStateOf(false) }
+
+    val screenHeightDp = LocalConfiguration.current.screenHeightDp
+    val maxRaidsHeight = (screenHeightDp * 0.40f).dp.coerceIn(150.dp, 300.dp)
+    val maxSearchHeight = (screenHeightDp * 0.34f).dp.coerceIn(130.dp, 250.dp)
 
     val raidSprites = remember(activeRaids, allSpecies) {
         activeRaids.associateWith { raid -> onResolveRaidSprite(raid) }
@@ -1752,6 +2029,14 @@ private fun QuickDrawerOverlay(
 
                 Spacer(modifier = Modifier.height(8.dp))
 
+                OverlayModeBar(
+                    currentMode = currentMode,
+                    isScanningNow = isScanningNow,
+                    onSelectMode = onSelectMode
+                )
+
+                Spacer(modifier = Modifier.height(8.dp))
+
                 // Minimalist #1A1C20 underline tabs: Raids | Search | Type Calc
                 val tabs = listOf("Raids", "Search", "Type Calc")
                 Row(
@@ -1797,7 +2082,7 @@ private fun QuickDrawerOverlay(
                             contentPadding = PaddingValues(vertical = 2.dp),
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .heightIn(min = 180.dp, max = 300.dp)
+                                .heightIn(min = 120.dp, max = maxRaidsHeight)
                         ) {
                             itemsIndexed(
                                 items = activeRaids,
@@ -1901,7 +2186,7 @@ private fun QuickDrawerOverlay(
                             verticalArrangement = Arrangement.spacedBy(6.dp),
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .heightIn(min = 160.dp, max = 250.dp)
+                                .heightIn(min = 100.dp, max = maxSearchHeight)
                         ) {
                             items(searchResults, key = { it.speciesId }) { species ->
                                 Surface(
@@ -2049,6 +2334,107 @@ private fun QuickDrawerOverlay(
                         fontWeight = FontWeight.Bold
                     )
                 }
+            }
+        }
+    }
+}
+
+private data class IndexedRaidEntry(
+    val entry: RaidBossEntry,
+    val speciesId: String?,
+    val normalizedName: String,
+    val isShadow: Boolean,
+    val isMega: Boolean
+)
+
+private val SHADOW_WORD_REGEX = Regex("""\bshadow\b""")
+private val MEGA_WORD_REGEX = Regex("""\b(?:mega|primal)\b""")
+private val NON_ALNUM_REGEX = Regex("""[^a-z0-9]+""")
+
+private fun normalizeRaidLookup(raw: String): String =
+    raw.lowercase(Locale.ROOT).replace(NON_ALNUM_REGEX, " ").trim()
+
+private fun isShadowContext(vararg parts: String?): Boolean =
+    parts.any { part -> part != null && SHADOW_WORD_REGEX.containsMatchIn(normalizeRaidLookup(part)) }
+
+private fun isMegaContext(vararg parts: String?): Boolean =
+    parts.any { part -> part != null && MEGA_WORD_REGEX.containsMatchIn(normalizeRaidLookup(part)) }
+
+private fun resolveActiveRaidEntry(
+    indexedRaids: List<IndexedRaidEntry>,
+    match: com.pogooverlay.app.core.data.SpeciesMatchResult
+): RaidBossEntry? {
+    if (indexedRaids.isEmpty()) return null
+    val targetSpeciesId = match.species.speciesId
+    val normalizedTitle = normalizeRaidLookup(match.displayTitle)
+    val normalizedSpeciesName = normalizeRaidLookup(match.species.speciesName)
+
+    val bySpeciesId = indexedRaids.filter { it.speciesId == targetSpeciesId }
+    val candidates = bySpeciesId.ifEmpty {
+        indexedRaids.filter {
+            it.normalizedName == normalizedTitle || it.normalizedName == normalizedSpeciesName
+        }
+    }
+    if (candidates.isEmpty()) return null
+    if (candidates.size == 1) return candidates[0].entry
+
+    val wantShadow = isShadowContext(match.detectedPrefix, match.displayTitle)
+    val wantMega = isMegaContext(match.detectedPrefix, match.displayTitle, match.species.speciesName) ||
+        "mega" in match.species.tags ||
+        "primal" in match.species.tags
+
+    return candidates.firstOrNull { it.isShadow == wantShadow && it.isMega == wantMega }?.entry
+        ?: candidates.firstOrNull { it.isShadow == wantShadow }?.entry
+        ?: candidates.firstOrNull { it.isMega == wantMega }?.entry
+        ?: candidates.firstOrNull()?.entry
+}
+
+private fun overlayModeLabel(mode: OverlayMode): String =
+    mode.name.lowercase(Locale.ROOT).replaceFirstChar { it.uppercase() }
+
+private fun overlayModeColor(mode: OverlayMode): Color = when (mode) {
+    OverlayMode.RAID -> Color(0xFFF7CF31)
+    OverlayMode.SCAN -> Color(0xFF047857)
+    OverlayMode.ROCKET -> Color(0xFFB42339)
+}
+
+private fun overlayModeTextColor(mode: OverlayMode): Color =
+    if (mode == OverlayMode.RAID) Color(0xFF1A1C20) else Color(0xFFFFFFFF)
+
+@Composable
+private fun OverlayModeBar(
+    currentMode: OverlayMode,
+    isScanningNow: Boolean,
+    onSelectMode: (OverlayMode) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(999.dp))
+            .background(Color(0xFFF1F3F7))
+            .padding(2.dp),
+        horizontalArrangement = Arrangement.spacedBy(2.dp)
+    ) {
+        OverlayMode.entries.forEach { mode ->
+            val selected = mode == currentMode
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .weight(1f)
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(if (selected) overlayModeColor(mode) else Color.Transparent)
+                    .clickable(enabled = !isScanningNow) { onSelectMode(mode) }
+                    .padding(horizontal = 8.dp, vertical = 5.dp)
+            ) {
+                Text(
+                    text = overlayModeLabel(mode),
+                    color = if (selected) overlayModeTextColor(mode) else Color(0xFF6E7582),
+                    fontSize = 11.sp,
+                    fontWeight = if (selected) FontWeight.ExtraBold else FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
             }
         }
     }

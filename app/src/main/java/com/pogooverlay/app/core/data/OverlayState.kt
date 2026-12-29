@@ -9,7 +9,8 @@ import kotlinx.coroutines.flow.update
 
 enum class OverlayMode {
     RAID,
-    SCAN
+    SCAN,
+    ROCKET
 }
 
 enum class RaidCardTab {

@@ -3,8 +3,10 @@ package com.pogooverlay.app.core.detector
 import com.pogooverlay.app.core.data.OverlayMode
 import com.pogooverlay.app.core.data.SpeciesMatchResult
 import com.pogooverlay.app.core.ocr.OcrLine
+import com.pogooverlay.app.core.rocket.RocketClue
 
 sealed class CaptureRouteResult<out R, out S> {
+    data class Rocket(val clue: RocketClue?) : CaptureRouteResult<Nothing, Nothing>()
     data class Raid<R>(val result: R) : CaptureRouteResult<R, Nothing>()
     data class Scan<S>(val result: S) : CaptureRouteResult<Nothing, S>()
 }
@@ -13,10 +15,12 @@ object CapturePipelineRouter {
     suspend fun <R, S> dispatch(
         mode: OverlayMode,
         onRaid: suspend () -> R,
-        onScan: suspend () -> S
+        onScan: suspend () -> S,
+        onRocket: suspend () -> RocketClue? = { null }
     ): CaptureRouteResult<R, S> = when (mode) {
         OverlayMode.RAID -> CaptureRouteResult.Raid(onRaid())
         OverlayMode.SCAN -> CaptureRouteResult.Scan(onScan())
+        OverlayMode.ROCKET -> CaptureRouteResult.Rocket(onRocket())
     }
 }
 

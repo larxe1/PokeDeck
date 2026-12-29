@@ -1,5 +1,6 @@
 package com.pogooverlay.app.core.pokebox
 
+import com.pogooverlay.app.core.data.MatchupSummary
 import com.pogooverlay.app.core.data.PokemonSpecies
 import com.pogooverlay.app.core.data.PokemonType
 import com.pogooverlay.app.core.data.TypeEffectivenessChart
@@ -17,13 +18,21 @@ object RaidBattleSimulator {
         else -> TierParams(hp = 15000, timerSec = 300, bossCpm = 0.79, bossDps = 40.0)
     }
 
-    fun calculateCycleDps(
+    private fun effectivenessMultiplier(moveType: PokemonType?, summary: MatchupSummary?): Double {
+        if (moveType == null || summary == null) return 1.0
+        return summary.doubleWeaknesses.firstOrNull { it.attackType == moveType }?.multiplier
+            ?: summary.singleWeaknesses.firstOrNull { it.attackType == moveType }?.multiplier
+            ?: summary.resistances.firstOrNull { it.attackType == moveType }?.multiplier
+            ?: 1.0
+    }
+
+    private fun calculateCycleDpsWithMatchup(
         attackerAtk: Double,
         defenderDef: Double,
         attackerTypes: List<PokemonType>,
         fast: MoveData,
         charged: MoveData,
-        defenderTypes: List<PokemonType>,
+        defenderMatchup: MatchupSummary?,
         isShadow: Boolean,
         weatherBoostTypes: Set<PokemonType> = emptySet()
     ): Double {
@@ -34,23 +43,8 @@ object RaidBattleSimulator {
         val fastStab = if (fastType != null && fastType in attackerTypes) 1.2 else 1.0
         val chargedStab = if (chargedType != null && chargedType in attackerTypes) 1.2 else 1.0
 
-        val fastEff = if (fastType != null && defenderTypes.isNotEmpty()) {
-            TypeEffectivenessChart.calculate(defenderTypes).let { summary ->
-                summary.doubleWeaknesses.firstOrNull { it.attackType == fastType }?.multiplier
-                    ?: summary.singleWeaknesses.firstOrNull { it.attackType == fastType }?.multiplier
-                    ?: summary.resistances.firstOrNull { it.attackType == fastType }?.multiplier
-                    ?: 1.0
-            }
-        } else 1.0
-
-        val chargedEff = if (chargedType != null && defenderTypes.isNotEmpty()) {
-            TypeEffectivenessChart.calculate(defenderTypes).let { summary ->
-                summary.doubleWeaknesses.firstOrNull { it.attackType == chargedType }?.multiplier
-                    ?: summary.singleWeaknesses.firstOrNull { it.attackType == chargedType }?.multiplier
-                    ?: summary.resistances.firstOrNull { it.attackType == chargedType }?.multiplier
-                    ?: 1.0
-            }
-        } else 1.0
+        val fastEff = effectivenessMultiplier(fastType, defenderMatchup)
+        val chargedEff = effectivenessMultiplier(chargedType, defenderMatchup)
 
         val fastWeather = if (fastType != null && fastType in weatherBoostTypes) 1.2 else 1.0
         val chargedWeather = if (chargedType != null && chargedType in weatherBoostTypes) 1.2 else 1.0
@@ -68,6 +62,29 @@ object RaidBattleSimulator {
         val cycleDamage = fastCountPerCycle * fastDmg + chargedDmg
 
         return (cycleDamage / cycleDurationSec).coerceAtLeast(0.1)
+    }
+
+    fun calculateCycleDps(
+        attackerAtk: Double,
+        defenderDef: Double,
+        attackerTypes: List<PokemonType>,
+        fast: MoveData,
+        charged: MoveData,
+        defenderTypes: List<PokemonType>,
+        isShadow: Boolean,
+        weatherBoostTypes: Set<PokemonType> = emptySet()
+    ): Double {
+        val defenderMatchup = defenderTypes.takeIf { it.isNotEmpty() }?.let { TypeEffectivenessChart.calculate(it) }
+        return calculateCycleDpsWithMatchup(
+            attackerAtk = attackerAtk,
+            defenderDef = defenderDef,
+            attackerTypes = attackerTypes,
+            fast = fast,
+            charged = charged,
+            defenderMatchup = defenderMatchup,
+            isShadow = isShadow,
+            weatherBoostTypes = weatherBoostTypes
+        )
     }
 
     fun evaluateMoveset(
@@ -94,7 +111,7 @@ object RaidBattleSimulator {
 
         for (f in fastPool) {
             for (c in chargedPool) {
-                val dps = calculateCycleDps(atk, neutralDef, ownTypes, f, c, emptyList(), isShadow = false)
+                val dps = calculateCycleDpsWithMatchup(atk, neutralDef, ownTypes, f, c, null, isShadow = false)
                 if (dps > bestDps) {
                     bestDps = dps
                     bestPair = f to c
@@ -103,15 +120,15 @@ object RaidBattleSimulator {
         }
         val (bestFast, bestCharged) = bestPair ?: return null
 
-        val savedFast = currentFastId?.let { movesById[it] }
+        val savedFast = currentFastId?.let { movesById[it] }?.takeIf { it.isFast }
         val savedChargeds = listOfNotNull(
             currentCharged1Id?.let { movesById[it] },
             currentCharged2Id?.let { movesById[it] }
-        )
+        ).distinctBy { it.moveId }.filterNot { it.isFast }
 
         val currentDps = if (savedFast != null && savedChargeds.isNotEmpty()) {
             savedChargeds.maxOf { c ->
-                calculateCycleDps(atk, neutralDef, ownTypes, savedFast, c, emptyList(), isShadow = false)
+                calculateCycleDpsWithMatchup(atk, neutralDef, ownTypes, savedFast, c, null, isShadow = false)
             }
         } else null
 
@@ -156,6 +173,7 @@ object RaidBattleSimulator {
         }
 
         val bossTypes = bossSpecies.parsedTypes()
+        val bossMatchup = bossTypes.takeIf { it.isNotEmpty() }?.let { TypeEffectivenessChart.calculate(it) }
         val bossEffDef = ((bossSpecies.baseDef.coerceAtLeast(120) + 15) * params.bossCpm).coerceAtLeast(50.0)
         val bossStatScale = ((bossSpecies.baseAtk.coerceAtLeast(150) + 15) * params.bossCpm / 190.0).coerceIn(0.65, 1.85)
         val adjustedBossDps = params.bossDps * bossStatScale
@@ -177,7 +195,7 @@ object RaidBattleSimulator {
             var optDps = 0.0
             for (f in fastPool) {
                 for (c in chargedPool) {
-                    val d = calculateCycleDps(effAtk, bossEffDef, spTypes, f, c, bossTypes, saved.isShadow, weatherBoostTypes)
+                    val d = calculateCycleDpsWithMatchup(effAtk, bossEffDef, spTypes, f, c, bossMatchup, saved.isShadow, weatherBoostTypes)
                     if (d > optDps) {
                         optDps = d
                         optFast = f
@@ -186,36 +204,15 @@ object RaidBattleSimulator {
                 }
             }
 
-            // Evaluate user's actual saved moves (or fall back to optimal if user hasn't picked moves yet)
-            val userFast = saved.fastMoveId?.let { movesById[it] }
-            val userChargeds = listOfNotNull(
+            // Don't treat an ideal TM upgrade as a move the player already has.
+            val usedFast = saved.fastMoveId?.let { movesById[it] }?.takeIf { it.isFast } ?: return@mapNotNull null
+            val choices = listOfNotNull(
                 saved.chargedMove1Id?.let { movesById[it] },
                 saved.chargedMove2Id?.let { movesById[it] }
-            )
-
-            var usedFast = userFast ?: optFast
-            var usedCharged = optCharged
-            var actualDps = optDps
-
-            if (userFast != null && userChargeds.isNotEmpty()) {
-                var bestSavedCharged = userChargeds.first()
-                var bestSavedDps = -1.0
-                for (c in userChargeds) {
-                    val d = calculateCycleDps(effAtk, bossEffDef, spTypes, userFast, c, bossTypes, saved.isShadow, weatherBoostTypes)
-                    if (d > bestSavedDps) {
-                        bestSavedDps = d
-                        bestSavedCharged = c
-                    }
-                }
-                usedFast = userFast
-                usedCharged = bestSavedCharged
-                actualDps = bestSavedDps
-            } else if (usedFast != null && usedCharged != null) {
-                actualDps = calculateCycleDps(effAtk, bossEffDef, spTypes, usedFast, usedCharged, bossTypes, saved.isShadow, weatherBoostTypes)
-            } else {
-                // Species has no move data at all -> baseline neutral DPS estimate
-                actualDps = (effAtk / bossEffDef) * 14.0
-            }
+            ).distinctBy { it.moveId }.filterNot { it.isFast }
+            val (usedCharged, actualDps) = choices.map { c ->
+                c to calculateCycleDpsWithMatchup(effAtk, bossEffDef, spTypes, usedFast, c, bossMatchup, saved.isShadow, weatherBoostTypes)
+            }.maxByOrNull { it.second } ?: return@mapNotNull null
 
             // Estimate attacker survival time & TDO
             val incomingDps = (adjustedBossDps * (120.0 / effDef)).coerceAtLeast(3.0)
@@ -229,9 +226,9 @@ object RaidBattleSimulator {
             val estimator = (timeToWin / params.timerSec.toDouble()).coerceIn(0.25, 99.0)
             val dmgPct = (100.0 / estimator).coerceIn(0.5, 200.0)
 
-            val suboptimal = (userFast != null && userChargeds.isNotEmpty() && optDps > actualDps * 1.08 && optFast != null && optCharged != null)
-            val hint = if (suboptimal && optFast != null && optCharged != null) {
-                "TM to ${optFast.displayName} + ${optCharged.displayName}"
+            val suboptimal = optDps > actualDps * 1.08 && optFast != null && optCharged != null
+            val hint = if (suboptimal) {
+                "Compare ${optFast.displayName} + ${optCharged.displayName}"
             } else null
 
             PersonalCounterResult(
@@ -258,8 +255,8 @@ object RaidBattleSimulator {
                 team = emptyList(),
                 teamEstimator = 99.0,
                 totalDamagePercent = 0.0,
-                verdictLabel = "No Match",
-                verdictDetail = "Could not match saved Pokémon to database."
+                verdictLabel = "Moves needed",
+                verdictDetail = "Save a Fast Attack and a Charged Attack in Pokébox."
             )
         }
 
@@ -271,7 +268,7 @@ object RaidBattleSimulator {
         val totalDamagePct = (100.0 / teamEstimator).coerceIn(1.0, 200.0)
 
         val label = when {
-            teamEstimator <= 1.0 -> "Soloable"
+            teamEstimator <= 1.0 -> "Possible solo"
             teamEstimator <= 1.5 -> "Easy Duo"
             teamEstimator <= 2.0 -> "Duo / Easy Trio"
             teamEstimator <= 3.0 -> "Winnable (3 Trainers)"

@@ -21,8 +21,10 @@ import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
+import com.pogooverlay.app.BuildConfig
 import com.pogooverlay.app.PoGoOverlayApp
 import com.pogooverlay.app.core.data.OverlayStateHolder
+import com.pogooverlay.app.core.update.AppUpdateManager
 import com.pogooverlay.app.overlay.OverlayService
 import com.pogooverlay.app.ui.home.HomeScreen
 import com.pogooverlay.app.ui.theme.PoGoOverlayTheme
@@ -33,8 +35,10 @@ class MainActivity : ComponentActivity() {
     companion object {
         private const val PREFS_NAME = "pogo_overlay_prefs"
         private const val KEY_DEBUG_ANNOTATED_CAPTURE = "debug_annotated_capture"
+        private const val EXTRA_DEBUG_AUTO_START_UPDATE = "debug_auto_start_update"
     }
 
+    private val updateManager by lazy { AppUpdateManager.getInstance(this) }
     private var hasOverlayPermission by mutableStateOf(false)
     private var hasNotificationPermission by mutableStateOf(true)
 
@@ -72,9 +76,14 @@ class MainActivity : ComponentActivity() {
         val pokeboxRepository = PoGoOverlayApp.instance.pokeboxRepository
         repository.ensureLoaded()
         pokeboxRepository.ensureLoaded()
+        val battles = PoGoOverlayApp.instance.battles
         lifecycleScope.launch {
-            repository.refreshLiveRaids()
+            repository.refreshLiveRaids(force = false)
         }
+        lifecycleScope.launch {
+            battles.refreshIfStale()
+        }
+        maybeHandleDebugAutoUpdate(intent)
 
         setContent {
             PoGoOverlayTheme {
@@ -86,6 +95,9 @@ class MainActivity : ComponentActivity() {
                 val savedPokemon by pokeboxRepository.savedPokemon.collectAsStateWithLifecycle()
                 val movesById by pokeboxRepository.movesById.collectAsStateWithLifecycle()
                 val overlayState by OverlayStateHolder.state.collectAsStateWithLifecycle()
+                val battleSources by PoGoOverlayApp.instance.battles.sources.collectAsStateWithLifecycle()
+                val updateState by updateManager.state.collectAsStateWithLifecycle()
+                val (currentVersionName, currentVersionCode) = remember { updateManager.getCurrentVersionInfo() }
                 val matcher = remember(species) { repository.getMatcher() }
 
                 HomeScreen(
@@ -101,9 +113,16 @@ class MainActivity : ComponentActivity() {
                     hasNotificationPermission = hasNotificationPermission,
                     needsNotificationPermission = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU,
                     matcher = matcher,
+                    currentVersionName = currentVersionName,
+                    currentVersionCode = currentVersionCode,
+                    updateState = updateState,
+                    rocketLineupsRevision = battleSources.revision,
+                    rocketLineupsDownloadedMs = battleSources.downloaded,
+                    rocketMovesDownloadedMs = battleSources.movesDownloaded,
+                    rocketFeedMessage = battleSources.message,
                     onRefreshRaids = {
                         lifecycleScope.launch {
-                            repository.refreshLiveRaids()
+                            repository.refreshLiveRaids(force = true)
                         }
                     },
                     onSavePokemon = { pokeboxRepository.savePokemon(it) },
@@ -114,11 +133,29 @@ class MainActivity : ComponentActivity() {
                         prefs.edit().putBoolean(KEY_DEBUG_ANNOTATED_CAPTURE, enabled).apply()
                         OverlayStateHolder.setDebugSaveAnnotatedCapture(enabled)
                     },
+                    onCheckForUpdate = { updateManager.checkForUpdate() },
+                    onStartUpdate = { updateManager.startUpdate(it) },
+                    onCancelUpdateDownload = { updateManager.cancelDownload() },
+                    onRetryCachedInstall = { updateManager.retryCachedInstall() },
+                    onConfirmPendingInstall = { updateManager.confirmPendingInstall() },
+                    onOpenFallbackInstaller = { updateManager.openFileProviderFallback() },
                     onActivateOverlay = ::activateOverlayWithCapture,
                     onStartManualOnly = ::startManualOnlyOverlay,
                     onStopOverlay = { OverlayService.stop(this) },
                 )
             }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        maybeHandleDebugAutoUpdate(intent)
+    }
+
+    private fun maybeHandleDebugAutoUpdate(intent: Intent?) {
+        if (BuildConfig.DEBUG && intent?.getBooleanExtra(EXTRA_DEBUG_AUTO_START_UPDATE, false) == true) {
+            updateManager.checkForUpdate(autoStartDownload = true)
         }
     }
 

@@ -1,11 +1,11 @@
 {
-  "version": "0.4.0",
-  "build": 5,
-  "updatedAt": "2026-12-29T16:59:00Z",
-  "notes": "PokeDeck v0.4.0 adds the Team GO Rocket decoder with on-demand Grunt dialogue OCR and shield-breaking counters, weather and Shadow/Super Mega/Max battle planning upgrades, second Charged Attack support, reliable offline-capable live data refresh, overlay navigation and layout polish, and in-app self-updating from Google Drive with GitHub Releases fallback.\n\nFirst-time release signing note: v0.3.0 used a debug signature, so uninstall v0.3.0 once before installing v0.4.0. All future updates will install in-place.",
-  "releaseNotes": "PokeDeck v0.4.0 adds the Team GO Rocket decoder with on-demand Grunt dialogue OCR and shield-breaking counters, weather and Shadow/Super Mega/Max battle planning upgrades, second Charged Attack support, reliable offline-capable live data refresh, overlay navigation and layout polish, and in-app self-updating from Google Drive with GitHub Releases fallback.\n\nFirst-time release signing note: v0.3.0 used a debug signature, so uninstall v0.3.0 once before installing v0.4.0. All future updates will install in-place.",
+  "version": "0.4.1",
+  "build": 6,
+  "updatedAt": "2026-12-30T01:55:00Z",
+  "notes": "PokeDeck v0.4.1 adds Pokébox Backup and Restore (JSON export and import with Merge or Replace) plus an optional Automatic Backup File that updates in Google Drive or local Documents after every save or delete. No login or server required. Update directly inside PokeDeck v0.4.0 without losing data.",
+  "releaseNotes": "PokeDeck v0.4.1 adds Pokébox Backup and Restore (JSON export and import with Merge or Replace) plus an optional Automatic Backup File that updates in Google Drive or local Documents after every save or delete. No login or server required. Update directly inside PokeDeck v0.4.0 without losing data.",
   "apkAssetName": "PokeDeck-arm64-v8a.apk",
-  "downloadUrl": "https://github.com/larxe1/PokeDeck/releases/download/v0.4.0/PokeDeck-arm64-v8a.apk",
+  "downloadUrl": "https://github.com/larxe1/PokeDeck/releases/download/v0.4.1/PokeDeck-arm64-v8a.apk",
   "driveVersionJsonFileId": "1dvozYjBz0BcJkVccFuaMb8MQOIY91dxE",
   "driveApkFileId": "1s62rQNjd_n4eW7zJIqYotCyn7S0aYV3u"
 }

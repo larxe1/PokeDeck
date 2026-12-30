@@ -78,6 +78,9 @@ import com.pogooverlay.app.core.data.SpeciesMatchResult
 import com.pogooverlay.app.core.data.TypeEffectivenessChart
 import com.pogooverlay.app.core.pokebox.MoveData
 import com.pogooverlay.app.core.pokebox.BattleSettings
+import com.pogooverlay.app.core.pokebox.PendingPokeboxImport
+import com.pogooverlay.app.core.pokebox.PokeboxAutoBackupState
+import com.pogooverlay.app.core.pokebox.PokeboxImportMode
 import com.pogooverlay.app.core.pokebox.SavedPokemon
 import com.pogooverlay.app.core.update.AppUpdateState
 import com.pogooverlay.app.core.update.RemoteReleaseInfo
@@ -132,6 +135,10 @@ fun HomeScreen(
     lastError: String?,
     savedPokemon: List<SavedPokemon>,
     movesById: Map<String, MoveData>,
+    pokeboxError: String? = null,
+    autoBackupState: PokeboxAutoBackupState = PokeboxAutoBackupState(),
+    pendingPokeboxImport: PendingPokeboxImport? = null,
+    pokeboxBackupNotice: String? = null,
     overlayState: OverlayRuntimeState,
     hasOverlayPermission: Boolean,
     hasNotificationPermission: Boolean,
@@ -147,6 +154,14 @@ fun HomeScreen(
     onRefreshRaids: () -> Unit,
     onSavePokemon: (SavedPokemon) -> Unit,
     onDeletePokemon: (String) -> Unit,
+    onExportPokebox: () -> Unit = {},
+    onRequestImportPokebox: () -> Unit = {},
+    onConfirmImportPokebox: (PokeboxImportMode) -> Unit = {},
+    onDismissPendingImport: () -> Unit = {},
+    onConfigureAutoBackup: () -> Unit = {},
+    onSyncAutoBackupNow: () -> Unit = {},
+    onDisableAutoBackup: () -> Unit = {},
+    onDismissBackupNotice: () -> Unit = {},
     onRequestOverlayPermission: () -> Unit,
     onRequestNotificationPermission: () -> Unit,
     onToggleDebugAnnotatedCapture: (Boolean) -> Unit,
@@ -301,8 +316,20 @@ fun HomeScreen(
                             speciesById = speciesById,
                             movesById = movesById,
                             matcher = matcher,
+                            pokeboxError = pokeboxError,
+                            autoBackupState = autoBackupState,
+                            pendingImport = pendingPokeboxImport,
+                            backupNotice = pokeboxBackupNotice,
                             onSavePokemon = onSavePokemon,
                             onDeletePokemon = onDeletePokemon,
+                            onExportPokebox = onExportPokebox,
+                            onRequestImportPokebox = onRequestImportPokebox,
+                            onConfirmImportPokebox = onConfirmImportPokebox,
+                            onDismissPendingImport = onDismissPendingImport,
+                            onConfigureAutoBackup = onConfigureAutoBackup,
+                            onSyncAutoBackupNow = onSyncAutoBackupNow,
+                            onDisableAutoBackup = onDisableAutoBackup,
+                            onDismissBackupNotice = onDismissBackupNotice,
                         )
 
                         HomeTab.SETUP -> SetupStatusContent(

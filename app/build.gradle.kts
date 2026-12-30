@@ -17,8 +17,8 @@ android {
             .orNull?.toIntOrNull()
         val testVersionNameOverride = providers.gradleProperty("testVersionNameOverride")
             .orNull?.takeIf { it.isNotBlank() }
-        versionCode = testVersionCodeOverride ?: 5
-        versionName = testVersionNameOverride ?: "0.4.0"
+        versionCode = testVersionCodeOverride ?: 6
+        versionName = testVersionNameOverride ?: "0.4.1"
     }
 
     buildTypes {

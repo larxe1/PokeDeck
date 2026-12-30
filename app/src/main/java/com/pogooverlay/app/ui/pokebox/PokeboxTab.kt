@@ -70,6 +70,9 @@ import com.pogooverlay.app.core.pokebox.MoveData
 import com.pogooverlay.app.core.pokebox.PokebattlerClient
 import com.pogooverlay.app.core.pokebox.BattleSettings
 import com.pogooverlay.app.core.pokebox.MaxForm
+import com.pogooverlay.app.core.pokebox.PendingPokeboxImport
+import com.pogooverlay.app.core.pokebox.PokeboxAutoBackupState
+import com.pogooverlay.app.core.pokebox.PokeboxImportMode
 import com.pogooverlay.app.core.pokebox.crowned
 import com.pogooverlay.app.core.pokebox.crownedMaxAttackName
 import com.pogooverlay.app.core.data.RaidBossEntry
@@ -88,6 +91,8 @@ import com.pogooverlay.app.ui.theme.PokedexSubtle
 import com.pogooverlay.app.ui.theme.PokedexSuccess
 import com.pogooverlay.app.ui.theme.PokedexSurface
 import kotlinx.coroutines.launch
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
 import java.util.UUID
 import kotlin.math.roundToInt
@@ -98,12 +103,25 @@ fun PokeboxTabContent(
     speciesById: Map<String, PokemonSpecies>,
     movesById: Map<String, MoveData>,
     matcher: PokemonNameMatcher,
+    pokeboxError: String? = null,
+    autoBackupState: PokeboxAutoBackupState = PokeboxAutoBackupState(),
+    pendingImport: PendingPokeboxImport? = null,
+    backupNotice: String? = null,
     onSavePokemon: (SavedPokemon) -> Unit,
     onDeletePokemon: (String) -> Unit,
+    onExportPokebox: () -> Unit = {},
+    onRequestImportPokebox: () -> Unit = {},
+    onConfirmImportPokebox: (PokeboxImportMode) -> Unit = {},
+    onDismissPendingImport: () -> Unit = {},
+    onConfigureAutoBackup: () -> Unit = {},
+    onSyncAutoBackupNow: () -> Unit = {},
+    onDisableAutoBackup: () -> Unit = {},
+    onDismissBackupNotice: () -> Unit = {},
 ) {
     var selectedForDetail by remember { mutableStateOf<SavedPokemon?>(null) }
     var editingPokemon by remember { mutableStateOf<SavedPokemon?>(null) }
     var showAddDialog by remember { mutableStateOf(false) }
+    var showBackupDialog by remember { mutableStateOf(false) }
 
     Column(
         modifier = Modifier
@@ -147,6 +165,67 @@ fun PokeboxTabContent(
             }
         }
 
+        Spacer(modifier = Modifier.height(10.dp))
+
+        PokeboxBackupStrip(
+            autoBackupState = autoBackupState,
+            onOpenBackupDialog = { showBackupDialog = true },
+            onRequestImport = onRequestImportPokebox,
+        )
+
+        if (!pokeboxError.isNullOrBlank()) {
+            Spacer(modifier = Modifier.height(8.dp))
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp),
+                color = PokedexDanger.copy(alpha = 0.08f),
+                border = BorderStroke(1.dp, PokedexDanger.copy(alpha = 0.35f)),
+            ) {
+                Text(
+                    text = pokeboxError,
+                    color = PokedexDanger,
+                    fontSize = 11.sp,
+                    lineHeight = 15.sp,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                )
+            }
+        }
+
+        if (!backupNotice.isNullOrBlank()) {
+            Spacer(modifier = Modifier.height(8.dp))
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp),
+                color = PokedexSurface,
+                border = BorderStroke(1.dp, PokedexBorder),
+            ) {
+                Row(
+                    modifier = Modifier.padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = backupNotice,
+                        color = PokedexInk,
+                        fontSize = 11.sp,
+                        lineHeight = 15.sp,
+                        modifier = Modifier.weight(1f),
+                    )
+                    IconButton(
+                        onClick = onDismissBackupNotice,
+                        modifier = Modifier.size(28.dp),
+                    ) {
+                        Icon(
+                            Icons.Rounded.Close,
+                            contentDescription = "Dismiss message",
+                            tint = PokedexMuted,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                }
+            }
+        }
+
         Spacer(modifier = Modifier.height(12.dp))
 
         if (savedPokemon.isEmpty()) {
@@ -158,7 +237,7 @@ fun PokeboxTabContent(
             ) {
                 Column(
                     modifier = Modifier.padding(18.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Text(
                         text = "Your Pokébox is empty",
@@ -167,11 +246,24 @@ fun PokeboxTabContent(
                         fontWeight = FontWeight.Bold,
                     )
                     Text(
-                        text = "Tap + Add above, or switch the overlay pill to Scan mode and tap 📷 on both the Appraisal screen and Moveset (in any order) to save exact IVs, level, and moves.",
+                        text = "Tap + Add above, restore a previous backup file, or switch the overlay pill to Scan mode to capture exact IVs, level, and moves.",
                         color = PokedexMuted,
                         fontSize = 12.sp,
                         lineHeight = 17.sp,
                     )
+                    OutlinedButton(
+                        onClick = onRequestImportPokebox,
+                        shape = RoundedCornerShape(50),
+                        border = BorderStroke(1.dp, PokedexBorder),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                    ) {
+                        Text(
+                            text = "Restore from Backup",
+                            color = PokedexInk,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
                 }
             }
         } else {
@@ -307,6 +399,37 @@ fun PokeboxTabContent(
                 onSavePokemon(saved)
                 showAddDialog = false
             },
+        )
+    }
+
+    if (showBackupDialog) {
+        PokeboxBackupDialog(
+            savedCount = savedPokemon.size,
+            autoBackupState = autoBackupState,
+            onDismiss = { showBackupDialog = false },
+            onExport = {
+                showBackupDialog = false
+                onExportPokebox()
+            },
+            onImport = {
+                showBackupDialog = false
+                onRequestImportPokebox()
+            },
+            onConfigureAutoBackup = {
+                showBackupDialog = false
+                onConfigureAutoBackup()
+            },
+            onSyncNow = onSyncAutoBackupNow,
+            onDisableAutoBackup = onDisableAutoBackup,
+        )
+    }
+
+    pendingImport?.let { preview ->
+        PokeboxConfirmImportDialog(
+            preview = preview,
+            hasExisting = savedPokemon.isNotEmpty(),
+            onDismiss = onDismissPendingImport,
+            onConfirm = onConfirmImportPokebox,
         )
     }
 }
@@ -1123,3 +1246,332 @@ fun formatLevel(lv: Double): String =
     if ((lv * 2.0).roundToInt() % 2 == 0) "${lv.toInt()}" else String.format(Locale.US, "%.1f", lv)
 
 private fun formatNumber(v: Int): String = String.format(Locale.US, "%,d", v)
+
+private fun formatBackupTime(epochMs: Long): String {
+    val fmt = SimpleDateFormat("MMM d, h:mm a", Locale.getDefault())
+    return fmt.format(Date(epochMs))
+}
+
+@Composable
+private fun PokeboxBackupStrip(
+    autoBackupState: PokeboxAutoBackupState,
+    onOpenBackupDialog: () -> Unit,
+    onRequestImport: () -> Unit,
+) {
+    val statusText = when {
+        autoBackupState.isSyncing -> "Syncing backup..."
+        !autoBackupState.lastError.isNullOrBlank() -> "Auto-backup paused"
+        autoBackupState.isEnabled && autoBackupState.lastSyncedEpochMs != null ->
+            "Auto-backup: ${formatBackupTime(autoBackupState.lastSyncedEpochMs)}"
+        autoBackupState.isEnabled -> "Auto-backup: On"
+        else -> "Auto-backup: Off"
+    }
+    val statusColor = when {
+        !autoBackupState.lastError.isNullOrBlank() -> PokedexDanger
+        autoBackupState.isEnabled -> PokedexSuccess
+        else -> PokedexMuted
+    }
+
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(14.dp),
+        color = PokedexSurface,
+        border = BorderStroke(1.dp, PokedexBorder),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 7.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text(
+                text = statusText,
+                color = statusColor,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier
+                    .weight(1f)
+                    .clickable { onOpenBackupDialog() },
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                TextButton(
+                    onClick = onOpenBackupDialog,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                    modifier = Modifier.height(28.dp),
+                ) {
+                    Text("Backup", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = PokedexInk)
+                }
+                TextButton(
+                    onClick = onRequestImport,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                    modifier = Modifier.height(28.dp),
+                ) {
+                    Text("Restore", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = PokedexInk)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PokeboxBackupDialog(
+    savedCount: Int,
+    autoBackupState: PokeboxAutoBackupState,
+    onDismiss: () -> Unit,
+    onExport: () -> Unit,
+    onImport: () -> Unit,
+    onConfigureAutoBackup: () -> Unit,
+    onSyncNow: () -> Unit,
+    onDisableAutoBackup: () -> Unit,
+) {
+    Dialog(onDismissRequest = onDismiss) {
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(20.dp),
+            color = PokedexSurface,
+            border = BorderStroke(1.dp, PokedexBorder),
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(18.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "Pokébox Backup",
+                        color = PokedexInk,
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    IconButton(onClick = onDismiss, modifier = Modifier.size(30.dp)) {
+                        Icon(Icons.Rounded.Close, contentDescription = "Close", tint = PokedexMuted)
+                    }
+                }
+
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp),
+                    color = PokedexSubtle,
+                    border = BorderStroke(1.dp, PokedexBorder),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text(
+                            text = "Save a Backup Copy",
+                            color = PokedexInk,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
+                        Text(
+                            text = "Export $savedCount saved Pokémon as a JSON file to Google Drive or Downloads.",
+                            color = PokedexMuted,
+                            fontSize = 11.sp,
+                            lineHeight = 15.sp,
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(
+                                onClick = onExport,
+                                shape = RoundedCornerShape(50),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = PokedexInk,
+                                    contentColor = Color.White,
+                                ),
+                                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                            ) {
+                                Text("Export Backup", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                            }
+                            OutlinedButton(
+                                onClick = onImport,
+                                shape = RoundedCornerShape(50),
+                                border = BorderStroke(1.dp, PokedexBorder),
+                                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                            ) {
+                                Text("Import File", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = PokedexInk)
+                            }
+                        }
+                    }
+                }
+
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp),
+                    color = PokedexSubtle,
+                    border = BorderStroke(1.dp, PokedexBorder),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text(
+                            text = "Automatic Backup File",
+                            color = PokedexInk,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
+                        Text(
+                            text = "Pick one file in Google Drive or Documents and PokeDeck updates it automatically after every save or delete.",
+                            color = PokedexMuted,
+                            fontSize = 11.sp,
+                            lineHeight = 15.sp,
+                        )
+                        if (autoBackupState.isEnabled) {
+                            Text(
+                                text = "File: ${autoBackupState.displayName ?: "pokedeck-pokebox-backup.json"}",
+                                color = PokedexInk,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            autoBackupState.lastSyncedEpochMs?.let { synced ->
+                                Text(
+                                    text = "Last synced: ${formatBackupTime(synced)}",
+                                    color = PokedexSuccess,
+                                    fontSize = 11.sp,
+                                )
+                            }
+                            autoBackupState.lastError?.let { err ->
+                                Text(
+                                    text = "Sync error: $err",
+                                    color = PokedexDanger,
+                                    fontSize = 11.sp,
+                                    lineHeight = 14.sp,
+                                )
+                            }
+                            Row(
+                                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Button(
+                                    onClick = onSyncNow,
+                                    enabled = !autoBackupState.isSyncing,
+                                    shape = RoundedCornerShape(50),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = PokedexInk,
+                                        contentColor = Color.White,
+                                    ),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                ) {
+                                    Text(
+                                        text = if (autoBackupState.isSyncing) "Syncing..." else "Sync Now",
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Bold,
+                                    )
+                                }
+                                OutlinedButton(
+                                    onClick = onConfigureAutoBackup,
+                                    shape = RoundedCornerShape(50),
+                                    border = BorderStroke(1.dp, PokedexBorder),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                ) {
+                                    Text("Change File", fontSize = 12.sp, color = PokedexInk)
+                                }
+                                TextButton(onClick = onDisableAutoBackup) {
+                                    Text("Turn Off", fontSize = 12.sp, color = PokedexDanger)
+                                }
+                            }
+                        } else {
+                            Button(
+                                onClick = onConfigureAutoBackup,
+                                shape = RoundedCornerShape(50),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = PokedexInk,
+                                    contentColor = Color.White,
+                                ),
+                                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                            ) {
+                                Text("Set Auto-Backup File", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PokeboxConfirmImportDialog(
+    preview: PendingPokeboxImport,
+    hasExisting: Boolean,
+    onDismiss: () -> Unit,
+    onConfirm: (PokeboxImportMode) -> Unit,
+) {
+    Dialog(onDismissRequest = onDismiss) {
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(20.dp),
+            color = PokedexSurface,
+            border = BorderStroke(1.dp, PokedexBorder),
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(18.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text(
+                    text = "Restore Pokébox",
+                    color = PokedexInk,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Bold,
+                )
+                Text(
+                    text = "Found ${preview.pokemon.size} Pokémon in ${preview.fileName}.",
+                    color = PokedexInk,
+                    fontSize = 13.sp,
+                )
+                Text(
+                    text = if (hasExisting) {
+                        "Merge keeps your current Pokémon and adds or updates matches. Replace All overwrites your current Pokébox."
+                    } else {
+                        "All ${preview.pokemon.size} Pokémon will be added to your Pokébox."
+                    },
+                    color = PokedexMuted,
+                    fontSize = 12.sp,
+                    lineHeight = 16.sp,
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    TextButton(onClick = onDismiss) {
+                        Text("Cancel", color = PokedexMuted, fontSize = 12.sp)
+                    }
+                    if (hasExisting) {
+                        TextButton(onClick = { onConfirm(PokeboxImportMode.REPLACE) }) {
+                            Text("Replace All", color = PokedexDanger, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Button(
+                        onClick = { onConfirm(PokeboxImportMode.MERGE) },
+                        shape = RoundedCornerShape(50),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = PokedexInk,
+                            contentColor = Color.White,
+                        ),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                    ) {
+                        Text(
+                            text = if (hasExisting) "Merge" else "Restore",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
